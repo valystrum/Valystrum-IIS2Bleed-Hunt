@@ -40,7 +40,7 @@
 
 .NOTES
     Product:   Valystrum IIS2Bleed Hunt
-    Version:   1.0.0
+    Version:   1.0.1
     Copyright: (c) 2026 Valystrum and contributors
     License:   MIT (see LICENSE)
     Project:   valystrum-iis2bleed-hunt - contributions welcome, see CONTRIBUTING.md
@@ -117,13 +117,32 @@ function Get-WebConfigLeakInfo([string]$Text) {
     [pscustomobject]@{
         ExplicitKey  = $Text -match '<machineKey[^>]*\b(validationKey|decryptionKey)\s*=\s*"[0-9A-Fa-f]{16,}'
         KeySource    = $src
-        ConnPassword = $Text -match 'connectionString\s*=\s*"[^"]*\b(password|pwd)\s*='
+        ConnPassword = $Text -match '=\s*"[^"]*\b(password|pwd)\s*=\s*[^";\s]'   # any attribute: connectionString="..." and appSettings value="..."
         AllManaged   = $Text -match 'runAllManagedModulesForAllRequests\s*=\s*"true"'
         DenyTilde    = $Text -match '<add\s+sequence\s*=\s*"~"'
     }
 }
 # Files the published routes can leak (iis2bleed.com): web.config by its 8.3 name, split .config files and backups by their real name.
 $LeakFileRx = '\.(?:config|bak|old|orig)$'
+# Whether a published route reaches a file that holds a secret. $HasShort: $true, $false, or $null when the 8.3 name could not be read.
+function Get-LeakRoute([string]$Name, [long]$Length, $HasShort, [string]$ShortName, [bool]$Closed) {
+    $text, $open = if ($Length -gt 256KB) { 'it is larger than 256 KB, so the IIS file cache does not hold it', $false }
+        elseif ($Name -ne 'web.config') { "it is reachable by its real name: IIS caches it, then answers $(if ($Name -match '\.config$') { '404.7' } else { '404.3' }); neither a ""~"" rule nor runAllManagedModulesForAllRequests closes that", $true }
+        elseif ($Closed) { 'runAllManagedModulesForAllRequests="true" or a "~" deny rule closes its 8.3 route', $false }
+        elseif ($null -eq $HasShort) { 'its 8.3 name could not be read, so the route is taken as open', $true }
+        elseif (-not $HasShort) { 'it has no 8.3 short name, so the published route does not reach it (other cached files can still leak)', $false }
+        else { "its 8.3 name $ShortName exists and nothing closes the route", $true }
+    [pscustomobject]@{ Text = $text; Open = $open }
+}
+# Files steps 3 and 6 look at, under one folder. Only these are kept (a web root can hold millions of uploads), and folder links
+# (junctions, symlinks) are not followed: Windows PowerShell 5.1 would follow them, also into a loop.
+$WebFileExt = '.aspx', '.ashx', '.asmx', '.asax', '.ascx', '.config', '.dll', '.cshtml'
+function Get-WebFile([string]$Dir) {
+    foreach ($i in Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue) {
+        if ($i.PSIsContainer) { if (-not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Get-WebFile $i.FullName } }
+        elseif ($i.Extension -in $WebFileExt -or $i.Name -match $LeakFileRx) { $i }
+    }
+}
 # Range value with the trigger shape: two open-ended ranges, the first starting after the second (Elastic hunt; the public scanners send
 # bytes=<size>-,<n>-). The two-range lookalike bytes=0-64,1000000000-1000000064 that Lupovis sees from scanners is not this shape.
 function Test-OverreadRange([string]$Range) {
@@ -151,7 +170,7 @@ $RealNameStageRx = '\.(?:config|bak|old|orig)$'
 $VehicleExt = 'png|gif|jpe?g|ico|svg|webp|bmp|css|js|txt|html?|xml|json|woff2?|ttf|eot|map'
 # Line-level prefilter for Select-String (IIS writes cs-uri-stem before sc-status): staging requests, Win32 status 998 (ERROR_NOACCESS),
 # a logged Range value, and 206 responses for vehicle-type files.
-$LogPrefilter = '(?:~|%7e)\d+(?:[./\s]|$)|\.(?:config|bak|old|orig)\s|\s998(?:\s|$)|bytes=\d+-|\.(?:' + $VehicleExt + ')\s.*\s206\s'
+$LogPrefilter = '(?:~|%7e)\d+(?:[./\s]|$)|\.(?:config|bak|old|orig)\s|\s998(?:\s|$)|bytes=\d+-|\.(?:' + $VehicleExt + ')\s.*\s206(?:\s|$)'
 # A private c-ip is usually a reverse proxy or load balancer: every client then shares it.
 function Test-PrivateIp([string]$Ip) {
     $Ip -match '^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.|::1$|f[cd][0-9a-f]{2}:|fe80:)'
@@ -161,7 +180,9 @@ function Test-PrivateIp([string]$Ip) {
 # was deserialized; "failed integrity check" as: a wrong key. Elastic also saw "was invalid" with an old key, so neither proves a payload ran.
 # Markers in the decoded PersistedState (zeroed.tech, Huntress, Kudelski, Mandiant, Unit 42): gadget types, a command line, an embedded
 # assembly. An encrypted ViewState (usual with an explicit decryptionKey) shows no markers until it is decrypted with the key.
-$ViewStateMarkerRx = 'TextFormattingRunProperties|ActivitySurrogateSelector|cmd(?:\.exe)?\s*/c|powershell|This program cannot be run in DOS mode'
+# Strong markers (a gadget type, an embedded program) do not occur in page state. Command words can: unencrypted ViewState holds page text.
+$ViewStateStrongRx = 'TextFormattingRunProperties|ActivitySurrogateSelector|This program cannot be run in DOS mode'
+$ViewStateMarkerRx = $ViewStateStrongRx + '|cmd(?:\.exe)?\s*/c|powershell'
 function Get-ViewStateInfo([string]$Message) {
     $state = if ($Message -match 'PersistedState:\s*(\S+)') { $Matches[1] } else { '' }
     $markers = @()
@@ -177,17 +198,20 @@ function Get-ViewStateInfo([string]$Message) {
     [pscustomobject]@{
         Reason      = if ($Message -match 'Reason:\s*([^\r\n]+)') { $Matches[1].Trim() } else { '' }
         ClientIp    = if ($Message -match '(?:Client IP|User host address):\s*(\S+)') { $Matches[1] } else { '' }
-        Path        = if ($Message -match '(?:Request path|Path):\s*(\S+)') { $Matches[1] } else { '' }
+        Path        = if ($Message -match 'Request path:\s*(\S+)') { $Matches[1] } else { '' }   # not "Application Virtual Path:", which comes first
         StateLength = $state.Length
         Markers     = $markers
+        Strong      = [bool](@($markers) -match $ViewStateStrongRx)
     }
 }
-# Command lines and log text can carry credentials (sqlcmd -P x, password=x, net user name x): the report keeps the kind, never the value.
+# Command lines and log text can carry credentials (sqlcmd -P x, password="x", net user name x, mysql -px): the report keeps the kind, never the value.
 function Hide-Secret([string]$Text) {
-    $t = $Text -replace '(?i)\b(password|passwd|pwd)(\s*[=:]\s*)[^;\s"'']+', '$1$2<redacted>'
-    $t = $t -replace '(?i)(\s[-/](?:password|passwd|pass|pwd)[\s:=]+)[^\s"'']+', '$1<redacted>'
-    $t = $t -creplace '(\s-P\s+)[^\s"'']+', '$1<redacted>'
-    $t -replace '(?i)(\bnet1?(?:\.exe)?\s+user\s+[^\s/]+\s+)(?!/)[^\s"'']+', '$1<redacted>'
+    $v = "(?:`"[^`"]*`"|'[^']*'|[^;\s`"']+)"   # a quoted or a bare value
+    $t = $Text -replace ('(?i)\b(password|passwd|pwd)(\s*[=:]\s*)' + $v), '$1$2<redacted>'
+    $t = $t -replace ('(?i)(\s[-/](?:password|passwd|pass|pwd)[\s:=]+)' + $v), '$1<redacted>'
+    $t = $t -creplace ('(\s-P\s+)' + $v), '$1<redacted>'
+    $t = $t -creplace '((?i:\bmysql\w*(?:\.exe)?)\b.*?\s-p)\S+', '$1<redacted>'
+    $t -replace ('(?i)(\bnet1?(?:\.exe)?\s+user\s+(?:/\S+\s+)*[^\s/]+\s+(?:/\S+\s+)*)(?!/)' + $v), '$1<redacted>'
 }
 
 # Evidence category when a call site does not set -EvidenceType. The explicit property on a call overrides this; this is only the fallback.
@@ -252,8 +276,9 @@ function Select-W3CRecord([string[]]$Files, [string]$Pattern, [datetime]$SinceUt
             $range = Get-W3CValue $fields $v 'Range'; if (-not $range) { $range = Get-W3CValue $fields $v 'cs(Range)' }
             $cip = Get-W3CValue $fields $v 'c-ip'
             $xff = Get-W3CValue $fields $v 'X-Forwarded-For'; if (-not $xff) { $xff = Get-W3CValue $fields $v 'cs(X-Forwarded-For)' }
-            # Behind a proxy (private c-ip) the first X-Forwarded-For address is the client; from a public c-ip the header is only the client's claim.
-            $client = if ($xff -and (Test-PrivateIp $cip)) { ($xff -split ',')[0].Trim('+', ' ') } else { $cip }
+            # Behind a proxy (private c-ip) the last X-Forwarded-For address is the one the proxy added; earlier ones, and the whole header
+            # from a public c-ip, are only the client's claim.
+            $client = if ($xff -and (Test-PrivateIp $cip)) { ($xff -split ',')[-1].Trim('+', ' ') } else { $cip }
             [pscustomobject]@{
                 TimestampUtc = $ts
                 SiteId       = Get-W3CValue $fields $v 's-sitename'
@@ -288,7 +313,12 @@ function Test-StagingRequest($r) {
     [bool]$r.ClientIp -and $r.Status -in '404', '405' -and (($r.UriStem -match $ShortNameRx) -or ($r.UriStem -match $RealNameStageRx -and $r.SubStatus -in '3', '7'))
 }
 # A staging request that can have put the file in the cache: the name exists (Win32 0, or the field is not logged) and no "~" rule refused it (404.5).
-function Test-CachingStage($r) { ($r.Win32 -in '0', '') -and $r.SubStatus -ne '5' }
+# IIS refuses a .config name whether or not the file exists, so a real-name request does not count when $SizeOf says the file is not there (-1).
+function Test-CachingStage($r, [scriptblock]$SizeOf) {
+    if ($r.Win32 -notin '0', '' -or $r.SubStatus -eq '5') { return $false }
+    if ($SizeOf -and $r.UriStem -notmatch $ShortNameRx) { return (& $SizeOf $r) -ne -1 }
+    $true
+}
 # URL prefix -> physical folder for every application and virtual directory of every site (from applicationHost.config), longest prefix first.
 function Get-IisSiteMap($Cfg) {
     $map = @{}
@@ -324,11 +354,11 @@ function Test-Oversize($r, [scriptblock]$SizeOf) {
     $sent = 0L
     if (-not [long]::TryParse([string]$r.BytesSent, [ref]$sent)) { return $false }
     $size = & $SizeOf $r
-    ($null -ne $size) -and ($sent -gt ([long]$size + 4096))
+    ($null -ne $size) -and ($size -ge 0) -and ($sent -gt ([long]$size + 4096))
 }
 
 # The IIS2Bleed log hunt. Returns finding rows (Check, Severity, Detail, EvidenceType, Confidence); the caller reports them.
-# $SizeOf (optional) returns the size on disk of the file a record names, or $null.
+# $SizeOf (optional) returns the size on disk of the file a record names, -1 when the path resolves but no file is there, $null when unknown.
 # 1) A staging request that can have cached a protected file, then a range reply to the same client within $WindowSeconds (iis2bleed.com,
 #    Kudelski, Elastic, HoneyLabs). The reply must come after the staging request. Confidence High when the reply has Win32 status 998,
 #    is larger than the file, or follows within 30 s (Elastic); Moderate otherwise. From a private c-ip (a proxy?) without such a marker:
@@ -345,7 +375,7 @@ function Find-Iis2BleedLogHit {
     $stageBy = Group-ByClient @($pass1 | Where-Object { Test-StagingRequest $_ })
     # Second pass, only for clients whose staging request can have cached a file, and only their range replies and POSTs.
     # shortcut: at most $MaxClients clients (protected short names first) so the address regex stays small; the rest are reported uncorrelated.
-    $cand = @($stageBy.Keys | Where-Object { @($stageBy[$_] | Where-Object { Test-CachingStage $_ }).Count } |
+    $cand = @($stageBy.Keys | Where-Object { @($stageBy[$_] | Where-Object { Test-CachingStage $_ $SizeOf }).Count } |
         Sort-Object { @($stageBy[$_] | Where-Object { $_.UriStem -match $ProtectedShortRx }).Count } -Descending)
     $ips = @($cand | Select-Object -First $MaxClients)
     if ($cand.Count -gt $MaxClients) { $rows.Add([pscustomobject]@{ Check = 'IIS log coverage'; Severity = 'Info'; EvidenceType = 'CoverageGap'; Confidence = 'Low'; Detail = "$($cand.Count) clients sent staging requests; only $MaxClients were checked for a following range reply." }) }
@@ -358,7 +388,7 @@ function Find-Iis2BleedLogHit {
     }
     $correlated = @{}; $probes = New-Object System.Collections.Generic.List[string]; $otherStage = 0
     foreach ($ip in $stageBy.Keys) {
-        $s = @($stageBy[$ip] | Where-Object { $_.TimestampUtc -and (Test-CachingStage $_) } | Sort-Object TimestampUtc)
+        $s = @($stageBy[$ip] | Where-Object { $_.TimestampUtc -and (Test-CachingStage $_ $SizeOf) } | Sort-Object TimestampUtc)
         $rest = @(if ($restBy.ContainsKey($ip)) { $restBy[$ip] | Where-Object TimestampUtc | Sort-Object TimestampUtc })
         $p = @($rest | Where-Object { $_.Status -eq '206' })
         $best = $null; $i = -1
@@ -417,7 +447,7 @@ function Find-Iis2BleedLogHit {
         }
         if ($max -lt 4) { continue }
         $size = if ($SizeOf) { & $SizeOf $t[0] } else { $null }
-        if ($null -ne $size -and ($size -lt 4KB -or $size -gt 256KB)) { continue }   # the tools use vehicles of 4 KB to 256 KB (iis2bleed.com)
+        if ($null -ne $size -and $size -ge 0 -and ($size -lt 4KB -or $size -gt 256KB)) { continue }   # the tools use vehicles of 4 KB to 256 KB (iis2bleed.com)
         if (++$bursts -gt $MaxRows) { continue }
         $rows.Add([pscustomobject]@{ Check = 'IIS log: repeated 206 for one small static file'; Severity = 'Medium'; EvidenceType = 'ExploitationAttempt'; Confidence = 'Low'
             Detail = "Client $($t[0].ClientIp): $max partial responses for $($t[0].UriStem) within 60 s ($($t.Count) in total), first [$(Format-LogRecord $t[0])]. The public tools sweep several ranges over one cached file of 4 KB to 256 KB; browsers rarely ask for parts of small files." })
@@ -469,7 +499,7 @@ function Get-EvtData($Evt) {
     $d
 }
 
-Write-Host "Valystrum IIS2Bleed Hunt v1.0.0 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
+Write-Host "Valystrum IIS2Bleed Hunt v1.0.1 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
 Write-Host "IIS2Bleed (CVE-2026-145705) hunt on $env:COMPUTERNAME - window $($Since.ToString('yyyy-MM-dd')) to now" -ForegroundColor Cyan
 
 # ================================================================= 1. Patch status
@@ -495,6 +525,7 @@ if ($needUbr -and $null -ne $ubr) {
 $pending = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
              'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') | Where-Object { Test-Path -LiteralPath $_ }
 if ($pending -and $patched -eq $false) { Add-Finding 'Patch' 'Medium' 'A restart is pending. If it belongs to the December update, the old HTTP.sys is still running: restart the server.' }
+elseif ($pending -and $patched) { Add-Finding 'Patch' 'Info' 'A restart is pending. If the fix was installed after the last boot shown above, the old HTTP.sys may still be running: restart the server.' }
 
 # ================================================================= 2. HTTP/2 and HTTP/3
 Write-Section '2. HTTP/2 and HTTP/3 (the attack surface)'
@@ -541,12 +572,10 @@ $webRoots.Add("$env:SystemDrive\inetpub\wwwroot")
 if ($cfg) { foreach ($vd in $cfg.SelectNodes('//sites/site/application/virtualDirectory')) { if ($vd.physicalPath) { $webRoots.Add([Environment]::ExpandEnvironmentVariables($vd.physicalPath)) } } }
 $webRoots = @($webRoots | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Sort-Object -Unique)
 foreach ($r in $webRoots) { Add-Finding 'Web root scanned' 'Info' $r }
-# Every file under the web roots, once (nested application roots and differently-cased paths would list it twice). Step 6 reuses the list.
-$webFiles = @(foreach ($r in $webRoots) { Get-ChildItem -LiteralPath $r -Recurse -File -Force -ErrorAction SilentlyContinue }) | Sort-Object FullName -Unique
+# The config, backup and code files under the web roots, once (nested application roots and differently-cased paths would list one twice). Step 6 reuses the list.
+$webFiles = @(foreach ($r in $webRoots) { Get-WebFile $r }) | Sort-Object FullName -Unique
 # shortcut: a global runAllManagedModulesForAllRequests="true" or "~" deny rule in applicationHost.config is taken to cover every site; <location> scoping is not parsed.
 $globalInfo = Get-WebConfigLeakInfo $ahcText
-# The server's own request-filtering hidden segments (bin, App_Data, ...): the published routes reach web.config only by its 8.3 name, not through them.
-$hiddenSegs = @(if ($cfg) { $cfg.SelectNodes('//requestFiltering/hiddenSegments/add') | ForEach-Object { $_.segment } | Where-Object { $_ -and $_ -notmatch '\.' } })
 $fso = $null; try { $fso = New-Object -ComObject Scripting.FileSystemObject } catch {}
 $rotate = New-Object System.Collections.Generic.List[string]
 $leakFiles = @($webFiles | Where-Object { $_.Name -match $LeakFileRx })
@@ -567,16 +596,9 @@ foreach ($wc in $leakFiles) {
     $short = $null; $hasShort = $null
     if ($isWebConfig -and $fso) { try { $short = $fso.GetFile($wc.FullName).ShortName; $hasShort = Test-ShortName $wc.Name $short } catch { $hasShort = $null } }
     $closed = $info.AllManaged -or $info.DenyTilde -or $globalInfo.AllManaged -or $globalInfo.DenyTilde
-    $seg = @($hiddenSegs | Where-Object { $wc.DirectoryName -match ('\\' + [regex]::Escape($_) + '(?:\\|$)') }) | Select-Object -First 1
-    $route, $open = if ($seg) { "it is under the hidden segment $seg (request filtering), which the published routes do not reach", $false }
-        elseif ($wc.Length -gt 256KB) { 'it is larger than 256 KB, so the IIS file cache does not hold it', $false }
-        elseif (-not $isWebConfig) { "it is reachable by its real name: IIS caches it, then answers $(if ($wc.Extension -eq '.config') { '404.7' } else { '404.3' }); neither a ""~"" rule nor runAllManagedModulesForAllRequests closes that", $true }
-        elseif ($closed) { 'runAllManagedModulesForAllRequests="true" or a "~" deny rule closes its 8.3 route', $false }
-        elseif ($null -eq $hasShort) { 'its 8.3 name could not be read, so the route is taken as open', $true }
-        elseif (-not $hasShort) { 'it has no 8.3 short name, so the published route does not reach it (other cached files can still leak)', $false }
-        else { "its 8.3 name $short exists and nothing closes the route", $true }
-    $sev = if ($open -and $patched -eq $false -and -not $protocolsOff) { 'Medium' } else { 'Info' }
-    $detail = "$($wc.FullName) holds [$($secrets -join ', ')]; $route." + $(if ($sev -eq 'Medium') { ' This server can leak it now: install the fix (step 1), then rotate these secrets.' } else { ' If the server was reachable over HTTP/2 or HTTP/3 without the fix, rotate them: patching does not invalidate a key that already leaked.' })
+    $route = Get-LeakRoute $wc.Name $wc.Length $hasShort $short $closed
+    $sev = if ($route.Open -and $patched -eq $false -and -not $protocolsOff) { 'Medium' } else { 'Info' }
+    $detail = "$($wc.FullName) holds [$($secrets -join ', ')]; $($route.Text)." + $(if ($sev -eq 'Medium') { ' This server can leak it now: install the fix (step 1), then rotate these secrets.' } else { ' If the server was reachable over HTTP/2 or HTTP/3 without the fix, rotate them: patching does not invalidate a key that already leaked.' })
     if ($isWebConfig) { Add-Finding 'web.config leak route' $sev $detail } else { Add-Finding 'Config or backup leak route' $sev $detail }
 }
 Add-Finding 'web.config' 'Info' "$($leakFiles.Count) config or backup file(s) checked. Auto-generated keys are not stored in web.config and do not leak this way; any cached static file of up to 256 KB can."
@@ -595,12 +617,12 @@ if ($unreadableLogs) { Add-Finding 'IIS log coverage' 'Info' "$($unreadableLogs.
 $seenFields = @{}
 $siteMap = Get-IisSiteMap $cfg
 $sizeCache = @{}
-# Size on disk today of the file a log record names (for "206 larger than the file"); $null when it cannot be resolved.
+# Size on disk today of the file a log record names; -1 when the path resolves but no file is there; $null when it cannot be resolved.
 $sizeOf = {
     param($r)
     $f = Resolve-LogUriPath $siteMap $r
     if (-not $f) { return $null }
-    if (-not $sizeCache.ContainsKey($f)) { $sizeCache[$f] = if (Test-Path -LiteralPath $f -PathType Leaf) { (Get-Item -LiteralPath $f -Force).Length } else { $null } }
+    if (-not $sizeCache.ContainsKey($f)) { $sizeCache[$f] = if (Test-Path -LiteralPath $f -PathType Leaf) { (Get-Item -LiteralPath $f -Force).Length } else { -1 } }
     $sizeCache[$f]
 }
 if ($logFiles.Count) {
@@ -646,29 +668,34 @@ foreach ($e in Get-Evt -LogName 'Application' -Id 1316) {
     if ($e.Message -notmatch 'ViewState|4009') { continue }
     $vs = Get-ViewStateInfo $e.Message
     $where = "$($e.TimeCreated) from $(if ($vs.ClientIp) { $vs.ClientIp } else { '?' }) on $(if ($vs.Path) { $vs.Path } else { '?' })"
-    if ($vs.Markers.Count) {
-        Add-Finding 'ViewState payload with code-execution markers (1316)' 'High' "$where. The logged ViewState ($($vs.StateLength) characters) decodes to [$($vs.Markers -join ', ')]: a deserialization payload. Check processes started by w3wp.exe around this time." -EvidenceType PostExploitationActivity -Confidence High
-    } elseif ($vs.Reason -match 'integrity') {
+    $wrongKey = $vs.Reason -match 'integrity'
+    if ($vs.Strong) {
+        # with a wrong key the payload was refused before deserialization: an attempt, not code that ran
+        $ran = if ($wrongKey) { 'It failed the integrity check (a wrong key), so it was not deserialized.' } else { 'Check processes started by w3wp.exe around this time.' }
+        Add-Finding 'ViewState payload with code-execution markers (1316)' 'High' "$where. The logged ViewState ($($vs.StateLength) characters) decodes to [$($vs.Markers -join ', ')]: a deserialization payload. $ran" -EvidenceType $(if ($wrongKey) { 'ExploitationAttempt' } else { 'PostExploitationActivity' }) -Confidence High
+    } elseif ($wrongKey -and -not $vs.Markers.Count) {
         $vsIntegrity++
     } elseif (++$vsRows -le 10) {
-        Add-Finding 'ViewState verification failed (1316)' 'Medium' "$where. Reason: $($vs.Reason) Mandiant reads ""Viewstate was invalid"" as: the key matched and the payload was deserialized; Elastic also saw it with an old key, and web farms with mismatched keys log it too. Logged ViewState: $($vs.StateLength) characters, no plain markers (an encrypted ViewState needs the machineKey to read)." -EvidenceType ExploitationAttempt -Confidence Moderate
+        $seen = if ($vs.Markers.Count) { "it contains [$($vs.Markers -join ', ')], which page text can also hold" } else { 'no plain markers (an encrypted ViewState needs the machineKey to read)' }
+        Add-Finding 'ViewState verification failed (1316)' 'Medium' "$where. Reason: $($vs.Reason) Mandiant reads ""Viewstate was invalid"" as: the key matched and the payload was deserialized; Elastic also saw it with an old key, and web farms with mismatched keys log it too. Logged ViewState: $($vs.StateLength) characters, $seen." -EvidenceType ExploitationAttempt -Confidence Moderate
     }
 }
 if ($vsRows -gt 10) { Add-Finding 'ViewState verification failed (1316)' 'Medium' "$($vsRows - 10) more ViewState event(s) not listed." -EvidenceType ExploitationAttempt -Confidence Moderate }
 if ($vsIntegrity) { Add-Finding 'ViewState verification failed (1316)' 'Info' "$vsIntegrity event(s) with ""failed integrity check"": ViewState signed with a different key (stale pages, web-farm key mismatch, or a guessed public key). A payload signed with the leaked key does not give this reason." -EvidenceType Context -Confidence Low }
 # Code run through forged ViewState starts as a child of w3wp.exe (Equixly, Kudelski, Elastic, Mandiant).
 $ShellChild = '\\(cmd|powershell|pwsh|whoami|certutil|curl|nslookup|net|net1|ipconfig|systeminfo|tasklist|hostname|netsh|reg|schtasks|bitsadmin|mshta|rundll32|wmic|nltest|cscript|wscript|icacls)\.exe$'
+# A busy Security log holds millions of 4688 events, so Windows filters on the parent (the match ignores letter case) and only those are read.
 $n4688 = 0
-Get-Evt -LogName 'Security' -Id 4688 | ForEach-Object {
-    $n4688++
-    if (-not ($_.Properties.Value -match '\\w3wp\.exe$')) { return }   # cheap test before the XML parse: most 4688 events are unrelated
-    $d = Get-EvtData $_
-    if ([string]$d['ParentProcessName'] -match '\\w3wp\.exe$') {
-        $sev = if ([string]$d['NewProcessName'] -match $ShellChild) { 'High' } else { 'Medium' }
-        Add-Finding 'Process started by w3wp.exe (4688)' $sev ("{0} | {1} | {2}" -f $_.TimeCreated, $d['NewProcessName'], $d['CommandLine'])
-    }
+try { $n4688 = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $Since } -MaxEvents 1 -ErrorAction Stop).Count } catch { $n4688 = 0 }
+$w3Paths = "$env:windir\System32\inetsrv\w3wp.exe", "$env:windir\SysWOW64\inetsrv\w3wp.exe"
+$xpath = "*[System[EventID=4688 and TimeCreated[@SystemTime>='{0}']] and EventData[{1}]]" -f $Since.ToUniversalTime().ToString('o'), (($w3Paths | ForEach-Object { "Data[@Name='ParentProcessName']='$_'" }) -join ' or ')
+$w3Events = @(); if ($n4688) { try { $w3Events = @(Get-WinEvent -LogName Security -FilterXPath $xpath -ErrorAction Stop) } catch { if ($_.Exception.Message -notmatch 'No events were found') { Write-Host "  (could not read Security 4688: $($_.Exception.Message))" -ForegroundColor DarkGray } } }
+foreach ($e in $w3Events) {
+    $d = Get-EvtData $e
+    $sev = if ([string]$d['NewProcessName'] -match $ShellChild) { 'High' } else { 'Medium' }
+    Add-Finding 'Process started by w3wp.exe (4688)' $sev ("{0} | {1} | {2}" -f $e.TimeCreated, $d['NewProcessName'], $d['CommandLine'])
 }
-Add-Finding 'Process audit' 'Info' "$n4688 process-creation (4688) events since $($Since.ToString('yyyy-MM-dd')). 0 = process auditing is off."
+Add-Finding 'Process audit' 'Info' $(if ($n4688) { "Process-creation (4688) events are logged since $($Since.ToString('yyyy-MM-dd')); $($w3Events.Count) have w3wp.exe as the parent." } else { "No process-creation (4688) events since $($Since.ToString('yyyy-MM-dd')): process auditing is off, or the log could not be read." })
 Get-Evt -LogName 'Microsoft-Windows-Sysmon/Operational' -Id 1 | ForEach-Object {
     if (-not ($_.Properties.Value -match '\\w3wp\.exe$')) { return }
     $d = Get-EvtData $_
@@ -685,12 +712,19 @@ foreach ($p in $procs) {
         Add-Finding 'Child of w3wp.exe (running)' $sev "PID $($p.ProcessId) $($p.Name): $($p.CommandLine)"
     }
 }
+# Pages an attacker can call directly get a row each; the rest (.dll, .config, ...) one row per folder, or one deployment gives hundreds of rows.
+$changedBy = @{}
 foreach ($f in $webFiles) {
-    if ($f.Extension -notin '.aspx', '.ashx', '.asmx', '.asax', '.ascx', '.config', '.dll', '.cshtml') { continue }
+    if ($f.Extension -notin $WebFileExt) { continue }
     if ($f.CreationTime -lt $Since -and $f.LastWriteTime -lt $Since) { continue }
+    if ($f.Extension -notin '.aspx', '.ashx', '.asmx') { $changedBy[$f.DirectoryName] = @($changedBy[$f.DirectoryName]) + $f.Name; continue }
     $sev = 'Medium'
-    if ($f.Extension -in '.aspx', '.ashx', '.asmx' -and $f.Length -lt 1MB -and (Select-String -LiteralPath $f.FullName -Pattern 'ProcessStartInfo|Process\.Start|FromBase64String|Assembly\.Load' -Quiet -ErrorAction SilentlyContinue)) { $sev = 'High' }
+    if ($f.Length -lt 1MB -and (Select-String -LiteralPath $f.FullName -Pattern 'ProcessStartInfo|Process\.Start|FromBase64String|Assembly\.Load' -Quiet -ErrorAction SilentlyContinue)) { $sev = 'High' }
     Add-Finding 'New/changed web file' $sev "$($f.FullName) (created $($f.CreationTime), modified $($f.LastWriteTime))"
+}
+foreach ($dir in ($changedBy.Keys | Sort-Object)) {
+    $names = @($changedBy[$dir] | Where-Object { $_ })
+    Add-Finding 'New/changed web file' 'Medium' "$dir : $($names.Count) code or config file(s) created or changed since $($Since.ToString('yyyy-MM-dd')), for example $(($names | Select-Object -First 5) -join ', '). A deployment does this too."
 }
 
 # ================================================================= Summary

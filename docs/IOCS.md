@@ -27,7 +27,8 @@ buffers with range processing enabled are affected too.
 A **staging request** makes IIS cache a protected file before it refuses it: its 8.3 short name answered 404
 (`WEB~1.CON` for `web.config`), or a split config or backup file requested by its real name, answered 404.7 or
 404.3 (EQ). It can have cached the file only when the name exists: Win32 status 0 (2 = a guess), and not
-404.5 (refused by a `~` deny rule).
+404.5 (refused by a `~` deny rule). IIS answers 404.7 for a `.config` name whether or not the file exists, so a
+real-name request counts only when the file is on disk (when the script can resolve the path).
 
 | Pattern | Severity in the script | Context | Source |
 |---|---|---|---|
@@ -48,7 +49,7 @@ Notes:
 - `web.config` by its real name is a hidden segment (404.8) and is not a staging request: that is why the
   published route uses the 8.3 name.
 - Behind a reverse proxy every client shares the proxy's `c-ip`. Log `X-Forwarded-For` as a custom field: the
-  script then uses its first address, but only when `c-ip` is private (from a public `c-ip` the header is the
+  script then uses its last address (the one the proxy added), but only when `c-ip` is private (from a public `c-ip` the header is the
   client's own claim).
 - Lupovis sees a two-range lookalike from scanners, `bytes=0-64,1000000000-1000000064` over HTTP/1.1. It is not
   the trigger shape and the script does not flag it.
@@ -69,7 +70,7 @@ Notes:
 |---|---|---|---|
 | System 1001 (WER-SystemErrorReporting) with bugcheck 0x3B or 0x12E | Medium | A response part of 2 KB or less that reaches uncommitted memory crashes the server (0x3B SYSTEM_SERVICE_EXCEPTION); fragment-cache applications crash with 0x12E INVALID_MDL_RANGE. Larger parts leak without a crash. Both codes have unrelated causes | EQ, HL, PT, TA |
 | A kernel dump (`MEMORY.DMP`, minidumps) written in the window with bugcheck 0x3B or 0x12E in its header | Medium | The same crash, still visible after the System log rolled over | EQ; header layout as read by the benyoungnz YARA rule |
-| Application 1316 (WebEventCode 4009) whose logged `PersistedState` decodes to a gadget type (`TextFormattingRunProperties`, `ActivitySurrogateSelector`), a command (`cmd /c`, `powershell`) or an embedded assembly | High | A deserialization payload. An encrypted ViewState shows none of this until it is decrypted with the key | HU, MA, U42, KS, zeroed.tech |
+| Application 1316 (WebEventCode 4009) whose logged `PersistedState` decodes to a gadget type (`TextFormattingRunProperties`, `ActivitySurrogateSelector`) or an embedded assembly | High | A deserialization payload; with "failed integrity check" it was refused, so it is an attempt. Command words alone (`cmd /c`, `powershell`) stay Medium: page text in unencrypted ViewState can hold them. An encrypted ViewState shows none of this until it is decrypted with the key | HU, MA, U42, KS, zeroed.tech |
 | Application 1316 with "Reason: Viewstate was invalid" (detail 50204) | Medium | Mandiant: the key matched and the payload was deserialized. Elastic also saw it with an old key; web farms with mismatched keys log it too | MA, EL, MD |
 | Application 1316 with "failed integrity check" (detail 50203) | Info | ViewState signed with a different key: stale pages, a web-farm key mismatch, or a guessed public key. Not what a payload signed with the leaked key gives | MA, MD |
 | Security 4688 / Sysmon 1 with parent `w3wp.exe` | High for shells and discovery tools (`cmd`, `powershell`, `whoami`, `icacls` and others), else Medium | Code run through forged ViewState starts as a child of `w3wp.exe` | EQ, KS, EL, BL, MA |
@@ -85,8 +86,8 @@ no event 1316 or process (EL lab). The script cannot see that use of the key.
 | Build with no MSRC row (Server 2016, Windows 11 23H2, older client releases) | Exposure (Medium) | MS, TS |
 | `EnableHttp2Tls`, `EnableHttp2Cleartext`, `EnableHttp3` not all `DWORD 0` on a server without the fix | Exposure (Medium). A string value `"0"` is not counted as off | EQ, KS |
 | HTTPS binding `sslFlags` 4 (DisableHTTP2) / 16 (DisableQUIC) | Info: covers only those bindings | MD, KS |
-| `web.config` with an explicit `machineKey` (hex `validationKey` / `decryptionKey`, also via `configSource`) or a connection string with a password, with an 8.3 short name, without `runAllManagedModulesForAllRequests="true"` or a `~` deny rule | Exposure (Medium) on a server without the fix; Info with rotation advice otherwise | EQ, KS |
-| A split `.config` file or a backup (`.bak`, `.old`, `.orig`) under a web root that holds such a secret, up to 256 KB, not under a request-filtering hidden segment | Exposure (Medium) on a server without the fix: reachable by its real name, and neither a `~` rule nor `runAllManagedModulesForAllRequests` closes that; Info otherwise | EQ |
+| `web.config` with an explicit `machineKey` (hex `validationKey` / `decryptionKey`, also via `configSource`) or a password in a connection string or `appSettings` value, with an 8.3 short name, without `runAllManagedModulesForAllRequests="true"` or a `~` deny rule | Exposure (Medium) on a server without the fix; Info with rotation advice otherwise | EQ, KS |
+| A split `.config` file or a backup (`.bak`, `.old`, `.orig`) under a web root that holds such a secret, up to 256 KB | Exposure (Medium) on a server without the fix: reachable by its real name, and neither a `~` rule nor `runAllManagedModulesForAllRequests` closes that; Info otherwise | EQ |
 | Auto-generated keys (no explicit `machineKey`) | Not leakable this way: stored outside `web.config` | EQ, KS |
 
 ## Fixed versions (December 8, 2026)

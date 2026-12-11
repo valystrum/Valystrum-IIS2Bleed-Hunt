@@ -127,6 +127,31 @@ Describe 'Leak routes (step 3)' {
         $i.AllManaged | Should -BeFalse
         $i.DenyTilde | Should -BeFalse
     }
+    It 'sees a password in an appSettings value, not only in connectionString' {
+        (Get-WebConfigLeakInfo '<appSettings><add key="Db" value="Server=x;User ID=u;Password=p" /></appSettings>').ConnPassword | Should -BeTrue
+        (Get-WebConfigLeakInfo '<appSettings><add key="PasswordPolicy" value="strict" /></appSettings>').ConnPassword | Should -BeFalse
+    }
+    It 'decides the route for <Case>: open <Open>' -ForEach @(
+        @{ Case = 'a web.config with a short name';           Name = 'web.config'; Len = 6KB;   Short = $true;  Closed = $false; Open = $true;  Text = 'WEB~1\.CON exists' }
+        @{ Case = 'a web.config without a short name';        Name = 'web.config'; Len = 6KB;   Short = $false; Closed = $false; Open = $false; Text = 'no 8\.3 short name' }
+        @{ Case = 'a web.config whose short name is unknown'; Name = 'web.config'; Len = 6KB;   Short = $null;  Closed = $false; Open = $true;  Text = 'could not be read' }
+        @{ Case = 'a web.config behind a "~" rule';           Name = 'web.config'; Len = 6KB;   Short = $true;  Closed = $true;  Open = $false; Text = 'closes its 8\.3 route' }
+        @{ Case = 'a split config, "~" rule or not';          Name = 'keys.config'; Len = 1KB;  Short = $null;  Closed = $true;  Open = $true;  Text = '404\.7' }
+        @{ Case = 'a backup';                                 Name = 'web.config.bak'; Len = 1KB; Short = $null; Closed = $true; Open = $true;  Text = '404\.3' }
+        @{ Case = 'a file too large for the cache';           Name = 'web.config'; Len = 300KB; Short = $true;  Closed = $false; Open = $false; Text = '256 KB' }
+    ) {
+        $r = Get-LeakRoute $Name $Len $Short 'WEB~1.CON' $Closed
+        $r.Open | Should -Be $Open
+        $r.Text | Should -Match $Text
+    }
+    It 'lists only config, backup and code files and does not follow folder links' {
+        $root = Join-Path $TestDrive 'site'; $out = Join-Path $TestDrive 'outside'
+        New-Item -ItemType Directory -Force -Path "$root\sub", $out | Out-Null
+        foreach ($f in "$root\web.config", "$root\sub\a.aspx", "$root\sub\old.bak", "$root\sub\photo.png", "$out\secret.config") { [IO.File]::WriteAllText($f, 'x') }
+        New-Item -ItemType Junction -Path "$root\link" -Target $out | Out-Null
+        $names = @(Get-WebFile $root | ForEach-Object { $_.Name } | Sort-Object)
+        ($names -join ',') | Should -Be 'a.aspx,old.bak,web.config'
+    }
     It 'follows a machineKey configSource' {
         (Get-WebConfigLeakInfo '<machineKey configSource="keys.config" />').KeySource | Should -Be 'keys.config'
     }
@@ -202,6 +227,12 @@ Describe 'Secrets stay out of the report' {
         @{ Name = 'pwd='; Text = 'tool.exe pwd=hunter2 /q'; Secret = 'hunter2' }
         @{ Name = 'a -Password switch'; Text = 'x.exe -Password hunter2'; Secret = 'hunter2' }
         @{ Name = 'net user'; Text = 'net user asp$ P@ssw0rd /add'; Secret = 'P@ssw0rd' }
+        @{ Name = 'net user with the switch first'; Text = 'net user /add bob Hunter2'; Secret = 'Hunter2' }
+        @{ Name = 'net user with a quoted password'; Text = 'net user bob "Hunter 2" /add'; Secret = 'Hunter 2' }
+        @{ Name = 'a quoted -P value'; Text = 'sqlcmd -S db -U sa -P "Secr3t one" -Q x'; Secret = 'Secr3t one' }
+        @{ Name = 'a double-quoted password='; Text = 'tool password="hunter2"'; Secret = 'hunter2' }
+        @{ Name = 'a single-quoted Password='; Text = 'app.exe "Server=x;Password=''hunter2'';"'; Secret = 'hunter2' }
+        @{ Name = 'mysql -p'; Text = 'mysql -u root -pHunter2 db'; Secret = 'Hunter2' }
     ) {
         $o = Hide-Secret $Text
         $o | Should -Not -Match ([regex]::Escape($Secret))
@@ -218,7 +249,7 @@ Describe 'Secrets stay out of the report' {
 Describe 'ViewState event 1316' {
     BeforeAll {
         function New-1316([string]$Reason, [string]$State) {
-            "Event code: 4009-++-Viewstate verification failed. Reason: $Reason`r`nRequest information:`r`n    Request path: C:\inetpub\wwwroot\Default.aspx`r`n    User host address: 203.0.113.5`r`nViewStateException information:`r`n    Exception message: Invalid viewstate.`r`n    Client IP: 203.0.113.5`r`n    Port: 51234`r`n    User-Agent: x`r`n    PersistedState: $State`r`n    Referer: `r`n    Path: /Default.aspx"
+            "Event code: 4009-++-Viewstate verification failed. Reason: $Reason`r`nApplication information:`r`n    Application Virtual Path: /`r`n    Application Path: C:\inetpub\wwwroot\`r`nRequest information:`r`n    Request path: /Default.aspx`r`n    User host address: 203.0.113.5`r`nViewStateException information:`r`n    Exception message: Invalid viewstate.`r`n    Client IP: 203.0.113.5`r`n    Port: 51234`r`n    User-Agent: x`r`n    PersistedState: $State`r`n    Referer: `r`n    Path: /Default.aspx"
         }
     }
     It 'finds gadget and command markers in a plain payload' {
@@ -228,7 +259,15 @@ Describe 'ViewState event 1316' {
         ($i.Markers -join ' ') | Should -Match 'cmd /c'
         $i.Reason | Should -Be 'Viewstate was invalid.'
         $i.ClientIp | Should -Be '203.0.113.5'
+        $i.Path | Should -Be '/Default.aspx'
         $i.StateLength | Should -Be $p.Length
+        $i.Strong | Should -BeTrue
+    }
+    It 'does not call page text that mentions a command a payload' {
+        $p = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('....How to run PowerShell scripts on a schedule....'))
+        $i = Get-ViewStateInfo (New-1316 'The viewstate supplied failed integrity check.' $p)
+        $i.Strong | Should -BeFalse
+        $i.Markers.Count | Should -Be 1
     }
     It 'finds an embedded assembly (UTF-16 text does not hide it either)' {
         $p = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('MZ This program cannot be run in DOS mode.') + [Text.Encoding]::Unicode.GetBytes('powershell -enc AAAA'))
@@ -445,9 +484,30 @@ Describe 'IIS log hunt' {
     It 'uses X-Forwarded-For behind a proxy to keep clients apart' {
         $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'
             '2026-12-09 10:00:00 GET /WEB~1.CON 10.0.0.9 203.0.113.50 404 0 0'
-            '2026-12-09 10:00:05 GET /a.png 10.0.0.9 198.51.100.60,+10.0.0.8 206 0 0')
+            '2026-12-09 10:00:05 GET /a.png 10.0.0.9 198.51.100.60 206 0 0')
         @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
         @($r | Where-Object Check -eq $Probe)[0].Detail | Should -Match '203\.0\.113\.50'
+    }
+    It 'uses the address the proxy added, not one the client put first in X-Forwarded-For' {
+        $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'
+            '2026-12-09 10:00:00 GET /WEB~1.CON 10.0.0.9 1.1.1.1,+203.0.113.50 404 0 0'
+            '2026-12-09 10:00:01 GET /a.png 10.0.0.9 2.2.2.2,+203.0.113.50 206 0 998')
+        $p = @($r | Where-Object Check -eq $Pattern)
+        $p.Count | Should -Be 1
+        $p[0].Detail | Should -Match 'Client 203\.0\.113\.50'
+    }
+    It 'does not count a real-name config request as staging when the file does not exist' {
+        $lines = @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /appsettings.config - 443 - 203.0.113.9 x - 404 7 0 1'
+            '2026-12-09 10:05:00 10.0.0.5 GET /video.mp4 - 443 - 203.0.113.9 x - 206 0 0 1')
+        @(Find-In $lines { -1 } | Where-Object Check -eq $Pattern).Count | Should -Be 0
+        @(Find-In $lines { 2000 } | Where-Object Check -eq $Pattern).Count | Should -Be 1
+    }
+    It 'sees a 206 when sc-status is the last column' {
+        $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip sc-win32-status sc-status'
+            '2026-12-09 10:00:00 GET /favicon.ico 203.0.113.9 0 206', '2026-12-09 10:00:01 GET /favicon.ico 203.0.113.9 0 206'
+            '2026-12-09 10:00:02 GET /favicon.ico 203.0.113.9 0 206', '2026-12-09 10:00:03 GET /favicon.ico 203.0.113.9 0 206')
+        @($r | Where-Object Check -eq 'IIS log: repeated 206 for one small static file').Count | Should -Be 1
     }
     It 'does not let a public client pick its identity with X-Forwarded-For' {
         $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'

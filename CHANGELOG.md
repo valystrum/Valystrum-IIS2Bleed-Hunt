@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-11
+
+### Fixed
+- Quoted passwords in command lines (`-P "x"`, `password="x"`, `Password='x'`), `net user /add name x` and
+  `mysql -px` are now redacted in the report.
+- Behind a proxy the client is the last `X-Forwarded-For` address (the one the proxy added). The first one is
+  the client's own claim and could be used to split the staging request and the 206 over two "clients".
+- A real-name `.config` or backup request counts as staging only when the file exists on disk: IIS answers
+  404.7 for a `.config` name that does not exist.
+- ViewState event 1316 is High only for a gadget type or an embedded assembly. Command words alone are Medium
+  (page text can hold them), and a payload that failed the integrity check is reported as an attempt.
+- The request path in ViewState findings was always `/` (it matched "Application Virtual Path").
+- A 206 is seen when `sc-status` is the last log column.
+- A password in an `appSettings` value is now seen, not only in `connectionString`.
+
+### Changed
+- Step 3 no longer treats files under hidden segments (`bin`, `App_Data`) as unreachable: no source says so.
+- Web roots: only config, backup and code files are listed, and folder links are not followed.
+- Security 4688 events are filtered by Windows on the `w3wp.exe` parent, not read one by one.
+- Changed `.dll`, `.config` and similar files are reported as one row per folder; pages still get a row each.
+- A pending restart is also reported (Info) when the revision is at or above the fix.
+
 ## [1.0.0] - 2026-12-11
 
 ### Added

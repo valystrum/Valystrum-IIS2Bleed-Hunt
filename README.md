@@ -54,10 +54,10 @@ rotate explicit machine keys and connection-string passwords on any server that 
 |---|---|---|
 | 1 | Patch status | Windows revision (UBR) against Microsoft's fixed revision for the build, builds with no fix listed, pending restart |
 | 2 | Attack surface | `EnableHttp2Tls`, `EnableHttp2Cleartext`, `EnableHttp3`, `EnableAltSvc` in HTTP.sys; HTTPS bindings and their `DisableHTTP2` / `DisableQUIC` flags |
-| 3 | What can leak | Every `web.config`, split `.config` file and backup (`.bak`, `.old`, `.orig`) under the IIS sites: explicit `machineKey` (also through `configSource`), connection strings with a password, and whether a route reaches it: the 8.3 short name of `web.config` (closed by `runAllManagedModulesForAllRequests` or a `~` deny rule), the real name of the others, the 256 KB cache limit, hidden segments |
+| 3 | What can leak | Every `web.config`, split `.config` file and backup (`.bak`, `.old`, `.orig`) under the IIS sites: explicit `machineKey` (also through `configSource`), connection strings or `appSettings` values with a password, and whether a route reaches it: the 8.3 short name of `web.config` (closed by `runAllManagedModulesForAllRequests` or a `~` deny rule), the real name of the others, the 256 KB cache limit |
 | 4 | IIS logs | A staging request (protected short name answered 404, or a split config / backup answered 404.7 / 404.3) followed by a 206 to the same client, with any POST to an `.aspx` page after it; short-name probes; replies with Win32 status 998; 206 responses larger than the file on disk; bursts of 206 responses for one small static file; a logged `Range` header with the trigger shape |
 | 5 | Crashes | System event 1001 and kernel dumps with bugcheck 0x3B or 0x12E (the HTTP.sys crash path) |
-| 6 | Use of a leaked key | ViewState events (1316): payloads that decode to gadget types, commands or an assembly, and the failure reason; processes started by `w3wp.exe` (4688, Sysmon, running); new or changed web files |
+| 6 | Use of a leaked key | ViewState events (1316): payloads that decode to a gadget type or an embedded assembly (High), command words and the failure reason (Medium); processes started by `w3wp.exe` (4688, Sysmon, running); new or changed pages, and other changed code or config files per folder |
 
 The detection patterns are in [docs/IOCS.md](docs/IOCS.md). **Where every check comes from, how it was
 checked, and where the sources disagree is in [docs/SOURCES.md](docs/SOURCES.md).**
@@ -169,8 +169,7 @@ An indicator outranks exposure, and exposure outranks a coverage gap. Without `-
   field, a match from a private `c-ip` is reported as Medium with Low confidence unless the reply carries a
   marker (Win32 998, or larger than the file).
 - The "206 larger than the file" check compares with the file's size today, so a file changed since can
-  cause it. Files under the server's request-filtering hidden segments (`bin`, `App_Data`) are taken as
-  unreachable.
+  cause it.
 - Fixed builds come from Microsoft's MSRC update guide. On Server 2025 and Windows 11 24H2 and later, the
   lower hotpatch revision is used as the threshold.
 - Patch-diff analysis (PenTestIT) says the fix is gated by a Windows feature flag, and that an override could
