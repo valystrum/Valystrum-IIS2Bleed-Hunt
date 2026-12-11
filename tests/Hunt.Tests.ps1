@@ -1,0 +1,507 @@
+# Copyright (c) 2026 Valystrum and contributors. Licensed under the MIT License.
+# Pester 5 tests for Valystrum IIS2Bleed Hunt. They load only the pure functions and do not run the Windows checks.
+
+BeforeAll {
+    $script:ScriptPath = Join-Path $PSScriptRoot '..\src\Valystrum-IIS2Bleed-Hunt.ps1'
+    $script:Source = Get-Content -LiteralPath $ScriptPath -Raw
+
+    # Load only the data and pure functions (between the data header and the helpers header).
+    $start = $Source.IndexOf('# ----------------------------------------------------------------- data and pure functions')
+    $end = $Source.IndexOf('# ----------------------------------------------------------------- helpers')
+    . ([scriptblock]::Create($Source.Substring($start, $end - $start)))
+}
+
+Describe 'Script file' {
+    It 'parses without errors' {
+        $tokens = $null; $errors = $null
+        [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$tokens, [ref]$errors) | Out-Null
+        $errors | Should -BeNullOrEmpty
+    }
+    It 'carries the Valystrum copyright and MIT license notice' {
+        $Source | Should -Match 'Copyright \(c\) 2026 Valystrum and contributors'
+        $Source | Should -Match 'MIT'
+    }
+    It 'declares the same version in the header and the banner' {
+        $Source -match 'Version:\s+(\d+\.\d+\.\d+)' | Should -BeTrue
+        $Source | Should -Match ('IIS2Bleed Hunt v' + [regex]::Escape($Matches[1]))
+    }
+    It 'is ASCII-only so Windows PowerShell 5.1 reads it correctly' {
+        [IO.File]::ReadAllBytes($ScriptPath) | Where-Object { $_ -gt 127 } | Should -BeNullOrEmpty
+    }
+    It 'does not assert compromise from an attempt' {
+        $Source | Should -Not -Match 'treat the server as compromised'
+        $Source | Should -Not -Match 'assume these secrets were stolen'
+    }
+    It 'stays read-only: no cmdlets or calls that change the system' {
+        $Source | Should -Not -Match '\b(Set-ItemProperty|New-ItemProperty|Remove-Item|Remove-ItemProperty|Set-Content|Add-Content|Stop-Service|Restart-Service|Stop-Process|Invoke-WebRequest|Invoke-RestMethod|Copy-Item|Move-Item|Rename-Item|Out-File|Start-Process|Clear-EventLog|wevtutil|appcmd)\b'
+        $Source | Should -Not -Match '\[IO\.File\]::(Write|Append|Delete|Move|Copy|Create|Replace)'
+        $Source | Should -Not -Match '\breg(\.exe)?\s+(add|delete|import|copy)\b'
+    }
+    It 'opens files for reading only' {
+        $opens = @([regex]::Matches($Source, '\[IO\.File\]::Open\([^)]*\)') | ForEach-Object { $_.Value })
+        $opens.Count | Should -BeGreaterThan 0
+        foreach ($o in $opens) { $o | Should -Match "'Open', 'Read', 'ReadWrite'" }
+    }
+}
+
+Describe 'Patch build checks (MSRC fixed revisions for CVE-2026-145705)' {
+    It 'maps Windows build <Os> (server: <Server>) to the fixed revision <Fixed>' -ForEach @(
+        @{ Os = 17763; Server = $true;  Fixed = 9623 }    # Server 2019 / Win10 1809, KB5134640
+        @{ Os = 19044; Server = $false; Fixed = 7940 }    # Win10 21H2, KB5134642
+        @{ Os = 19045; Server = $false; Fixed = 7940 }    # Win10 22H2
+        @{ Os = 20348; Server = $true;  Fixed = 6016 }    # Server 2022, KB5133464
+        @{ Os = 26100; Server = $true;  Fixed = 33917 }   # Server 2025 hotpatch KB5134633 (regular KB5134635 = 34029)
+        @{ Os = 26100; Server = $false; Fixed = 10185 }   # Win11 24H2 hotpatch KB5135659 (regular KB5135566 = 10248)
+        @{ Os = 26200; Server = $false; Fixed = 10185 }   # Win11 25H2
+        @{ Os = 26300; Server = $false; Fixed = 10185 }   # Win11 26H2
+        @{ Os = 28000; Server = $false; Fixed = 3779 }    # Win11 26H1, KB5135564
+    ) {
+        (Get-FixedHttpSysRevision $Os $Server) | Should -Be $Fixed
+    }
+    It 'has no fixed revision for builds MSRC does not list (<Os>)' -ForEach @(
+        @{ Os = 14393 }, @{ Os = 9600 }, @{ Os = 9200 }, @{ Os = 22631 }, @{ Os = 22621 }
+    ) {
+        Get-FixedHttpSysRevision $Os $true | Should -BeNullOrEmpty
+    }
+    It 'accepts the December 10 out-of-band update: its revision is at or above the IIS2Bleed fix on build <Os>' -ForEach @(
+        @{ Os = 17763; Server = $true;  Oob = 9625 }
+        @{ Os = 19045; Server = $false; Oob = 7943 }
+        @{ Os = 20348; Server = $true;  Oob = 6019 }
+        @{ Os = 26100; Server = $true;  Oob = 33922 }
+        @{ Os = 26100; Server = $false; Oob = 10187 }
+        @{ Os = 28000; Server = $false; Oob = 3782 }
+    ) {
+        # MSRC CVE-2026-105519 lowest fixed revisions; the OOB KBs supersede the December 8 KBs.
+        $Oob | Should -BeGreaterOrEqual (Get-FixedHttpSysRevision $Os $Server)
+    }
+    It 'names a fix KB for every build it knows' {
+        foreach ($b in 17763, 19044, 19045, 20348, 26100, 26200, 26300, 28000) { $FixKBs[$b] | Should -Match 'KB\d{7}' -Because $b }
+    }
+}
+
+Describe 'HTTP/2 and HTTP/3 state' {
+    It 'calls the workaround complete only when all three values are DWORD 0' {
+        Test-ProtocolsDisabled @{ EnableHttp2Tls = 0; EnableHttp2Cleartext = 0; EnableHttp3 = 0 } | Should -BeTrue
+    }
+    It 'does not treat <Name> as disabled' -ForEach @(
+        @{ Name = 'missing values (Windows default)'; Reg = @{ EnableHttp2Tls = $null; EnableHttp2Cleartext = $null; EnableHttp3 = $null } }
+        @{ Name = 'HTTP/3 left on';                    Reg = @{ EnableHttp2Tls = 0; EnableHttp2Cleartext = 0; EnableHttp3 = 1 } }
+        @{ Name = 'cleartext not set';                 Reg = @{ EnableHttp2Tls = 0; EnableHttp2Cleartext = $null; EnableHttp3 = 0 } }
+        @{ Name = 'REG_SZ "0" values (reg add without /t)'; Reg = @{ EnableHttp2Tls = '0'; EnableHttp2Cleartext = '0'; EnableHttp3 = '0' } }
+        @{ Name = 'empty strings';                     Reg = @{ EnableHttp2Tls = ''; EnableHttp2Cleartext = ''; EnableHttp3 = '' } }
+    ) {
+        Test-ProtocolsDisabled $Reg | Should -BeFalse
+    }
+    It 'reads sslFlags <Value> as <Flags>' -ForEach @(
+        @{ Value = ''; Flags = 0 }
+        @{ Value = '1'; Flags = 1 }
+        @{ Value = '20'; Flags = 20 }
+        @{ Value = 'Sni, DisableHTTP2'; Flags = 5 }
+        @{ Value = 'DisableQUIC'; Flags = 16 }
+    ) {
+        ConvertTo-SslFlags $Value | Should -Be $Flags
+    }
+}
+
+Describe 'Leak routes (step 3)' {
+    It 'sees an 8.3 alias only when Windows reports a different short name' {
+        Test-ShortName 'web.config' 'WEB~1.CON' | Should -BeTrue
+        Test-ShortName 'web.config' 'web.config' | Should -BeFalse
+        Test-ShortName 'web.config' '' | Should -BeFalse
+    }
+    It 'finds an explicit machineKey, a password connection string and route closers' {
+        $i = Get-WebConfigLeakInfo @'
+<configuration><system.web><machineKey validationKey="0123456789ABCDEF0123456789ABCDEF" decryptionKey="0123456789ABCDEF0123456789ABCDEF" validation="HMACSHA256" /></system.web>
+<connectionStrings><add name="db" connectionString="Server=x;User ID=u;Password=p" /></connectionStrings>
+<system.webServer><modules runAllManagedModulesForAllRequests="true" /><security><requestFiltering><denyUrlSequences><add sequence="~" /></denyUrlSequences></requestFiltering></security></system.webServer></configuration>
+'@
+        $i.ExplicitKey | Should -BeTrue
+        $i.ConnPassword | Should -BeTrue
+        $i.AllManaged | Should -BeTrue
+        $i.DenyTilde | Should -BeTrue
+    }
+    It 'does not call an auto-generated or integrated-security config explicit' {
+        $i = Get-WebConfigLeakInfo '<machineKey validationKey="AutoGenerate,IsolateApps" decryptionKey="AutoGenerate,IsolateApps" /><add connectionString="Server=x;Integrated Security=true" /><modules runAllManagedModulesForAllRequests="false" />'
+        $i.ExplicitKey | Should -BeFalse
+        $i.ConnPassword | Should -BeFalse
+        $i.AllManaged | Should -BeFalse
+        $i.DenyTilde | Should -BeFalse
+    }
+    It 'follows a machineKey configSource' {
+        (Get-WebConfigLeakInfo '<machineKey configSource="keys.config" />').KeySource | Should -Be 'keys.config'
+    }
+    It 'checks config and backup files: <Name> is <Hit>' -ForEach @(
+        @{ Name = 'web.config'; Hit = $true }, @{ Name = 'machineKey.config'; Hit = $true }, @{ Name = 'web.config.bak'; Hit = $true }
+        @{ Name = 'web.old'; Hit = $true }, @{ Name = 'web.config.orig'; Hit = $true }, @{ Name = 'web.configx'; Hit = $false }, @{ Name = 'logo.png'; Hit = $false }
+    ) {
+        ($Name -match $LeakFileRx) | Should -Be $Hit
+    }
+}
+
+Describe 'Patterns' {
+    It 'flags the short-name request <Uri>' -ForEach @(
+        @{ Uri = '/WEB~1.CON' }, @{ Uri = '/app/WEB~1.CON' }, @{ Uri = '/WEB%7E1.CON' }, @{ Uri = '/PROGRA~1/' }
+    ) {
+        $Uri | Should -Match $ShortNameRx
+    }
+    It 'does not flag <Uri>' -ForEach @(
+        @{ Uri = '/~user/index.html' }, @{ Uri = '/web.config' }, @{ Uri = '/a~b.png' }
+    ) {
+        $Uri | Should -Not -Match $ShortNameRx
+    }
+    It 'knows the protected short name <Uri>' -ForEach @(
+        @{ Uri = '/WEB~1.CON' }, @{ Uri = '/APP~12.CONFIG' }, @{ Uri = '/DEFAUL~1.ASP' }, @{ Uri = '/WEB~1.BAK' }, @{ Uri = '/GLOBAL~1.ASA' }, @{ Uri = '/SITE~1.MAS' }, @{ Uri = '/web%7e1.con' }
+    ) {
+        $Uri | Should -Match $ProtectedShortRx
+    }
+    It 'does not call <Uri> protected' -ForEach @(
+        @{ Uri = '/PROGRA~1/x.png' }, @{ Uri = '/IMAGE~1.PNG' }, @{ Uri = '/WEB~1.CONX' }, @{ Uri = '/web.config' }
+    ) {
+        $Uri | Should -Not -Match $ProtectedShortRx
+    }
+    It 'flags the trigger Range <Range>' -ForEach @(
+        @{ Range = 'bytes=99710-,512-' }, @{ Range = 'bytes=1024-,+256-' }
+    ) {
+        Test-OverreadRange $Range | Should -BeTrue
+    }
+    It 'does not flag the ordinary Range <Range>' -ForEach @(
+        @{ Range = 'bytes=0-99' }, @{ Range = 'bytes=512-,99710-' }, @{ Range = 'bytes=100-,0-' }, @{ Range = '' }, @{ Range = 'bytes=0-0,100-200' }
+        @{ Range = 'bytes=0-64,1000000000-1000000064' }   # Lupovis: the two-range scanner lookalike
+    ) {
+        Test-OverreadRange $Range | Should -BeFalse
+    }
+    It 'matches the bugcheck code, not a parameter: <Name>' -ForEach @(
+        @{ Name = '32-bit 0x3B'; Msg = 'The computer has rebooted from a bugcheck.  The bugcheck was: 0x0000003b (0x00000000c0000005, 0xfffff80412345678, 0x0, 0x0). A dump was saved in: C:\Windows\MEMORY.DMP.'; Hit = $true }
+        @{ Name = '64-bit 0x12E'; Msg = 'The bugcheck was: 0x000000000000012e (0x1, 0x2, 0x3, 0x4).'; Hit = $true }
+        @{ Name = 'other code'; Msg = 'The bugcheck was: 0x0000001e (0xffffffffc0000096, 0x000000000000003b, 0x0, 0x0).'; Hit = $false }
+        @{ Name = '0x3B0 is not 0x3B'; Msg = 'The bugcheck was: 0x000003b0 (0x0).'; Hit = $false }
+    ) {
+        ($Msg -match $BugcheckRx) | Should -Be $Hit
+    }
+    It 'reads the bugcheck code from a 64-bit dump header' {
+        $h = New-Object byte[] 64
+        [Text.Encoding]::ASCII.GetBytes('PAGEDU64').CopyTo($h, 0)
+        [BitConverter]::GetBytes([uint32]0x3B).CopyTo($h, 0x38)
+        Get-DumpBugcheck $h | Should -Be 0x3B
+        Get-DumpBugcheck (New-Object byte[] 64) | Should -BeNullOrEmpty
+        Get-DumpBugcheck (New-Object byte[] 16) | Should -BeNullOrEmpty
+    }
+    It 'sees <Ip> as private: <Hit>' -ForEach @(
+        @{ Ip = '10.1.2.3'; Hit = $true }, @{ Ip = '172.16.0.1'; Hit = $true }, @{ Ip = '192.168.1.1'; Hit = $true }, @{ Ip = '100.64.0.1'; Hit = $true }
+        @{ Ip = '::1'; Hit = $true }, @{ Ip = 'fd00::1'; Hit = $true }, @{ Ip = '203.0.113.5'; Hit = $false }, @{ Ip = '172.32.0.1'; Hit = $false }
+        @{ Ip = '100.128.0.1'; Hit = $false }, @{ Ip = '2001:db8::1'; Hit = $false }
+    ) {
+        Test-PrivateIp $Ip | Should -Be $Hit
+    }
+}
+
+Describe 'Secrets stay out of the report' {
+    It 'redacts <Name>' -ForEach @(
+        @{ Name = 'sqlcmd -P'; Text = 'C:\x\sqlcmd.exe -S db -U sa -P Secr3t! -Q "select 1"'; Secret = 'Secr3t!' }
+        @{ Name = 'a connection string'; Text = 'Server=x;User ID=u;Password=p@ss;'; Secret = 'p@ss' }
+        @{ Name = 'pwd='; Text = 'tool.exe pwd=hunter2 /q'; Secret = 'hunter2' }
+        @{ Name = 'a -Password switch'; Text = 'x.exe -Password hunter2'; Secret = 'hunter2' }
+        @{ Name = 'net user'; Text = 'net user asp$ P@ssw0rd /add'; Secret = 'P@ssw0rd' }
+    ) {
+        $o = Hide-Secret $Text
+        $o | Should -Not -Match ([regex]::Escape($Secret))
+        $o | Should -Match '<redacted>'
+    }
+    It 'leaves <Text> alone' -ForEach @(
+        @{ Text = 'net user bob /domain' }, @{ Text = 'Get-ChildItem -Path C:\x' }, @{ Text = 'holds [connection string with a password]' }
+        @{ Text = 'Client 203.0.113.5 GET /WEB~1.CON -> 404 win32 0' }
+    ) {
+        Hide-Secret $Text | Should -Be $Text
+    }
+}
+
+Describe 'ViewState event 1316' {
+    BeforeAll {
+        function New-1316([string]$Reason, [string]$State) {
+            "Event code: 4009-++-Viewstate verification failed. Reason: $Reason`r`nRequest information:`r`n    Request path: C:\inetpub\wwwroot\Default.aspx`r`n    User host address: 203.0.113.5`r`nViewStateException information:`r`n    Exception message: Invalid viewstate.`r`n    Client IP: 203.0.113.5`r`n    Port: 51234`r`n    User-Agent: x`r`n    PersistedState: $State`r`n    Referer: `r`n    Path: /Default.aspx"
+        }
+    }
+    It 'finds gadget and command markers in a plain payload' {
+        $p = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('..Microsoft.VisualStudio.Text.Formatting.TextFormattingRunProperties..cmd /c whoami..'))
+        $i = Get-ViewStateInfo (New-1316 'Viewstate was invalid.' $p)
+        $i.Markers | Should -Contain 'TextFormattingRunProperties'
+        ($i.Markers -join ' ') | Should -Match 'cmd /c'
+        $i.Reason | Should -Be 'Viewstate was invalid.'
+        $i.ClientIp | Should -Be '203.0.113.5'
+        $i.StateLength | Should -Be $p.Length
+    }
+    It 'finds an embedded assembly (UTF-16 text does not hide it either)' {
+        $p = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('MZ This program cannot be run in DOS mode.') + [Text.Encoding]::Unicode.GetBytes('powershell -enc AAAA'))
+        $m = (Get-ViewStateInfo (New-1316 'Viewstate was invalid.' $p)).Markers
+        $m | Should -Contain 'This program cannot be run in DOS mode'
+        $m | Should -Contain 'powershell'
+    }
+    It 'reports no markers for an encrypted or undecodable payload and does not throw' {
+        $rnd = New-Object byte[] 512; (New-Object Random 7).NextBytes($rnd)
+        (Get-ViewStateInfo (New-1316 'Viewstate was invalid.' ([Convert]::ToBase64String($rnd)))).Markers.Count | Should -Be 0
+        (Get-ViewStateInfo (New-1316 'The viewstate supplied failed integrity check.' '!!not-base64!!')).Markers.Count | Should -Be 0
+        (Get-ViewStateInfo (New-1316 'The viewstate supplied failed integrity check.' 'x')).Reason | Should -Match 'integrity'
+    }
+}
+
+Describe 'Exposure and indicator counts' {
+    It 'does not count an unpatched server as a compromise' {
+        $c = Get-FindingCounts @([pscustomobject]@{ Check = 'Patch'; Severity = 'High' }, [pscustomobject]@{ Check = 'HTTP/2 or HTTP/3 enabled'; Severity = 'Medium' }, [pscustomobject]@{ Check = 'Patch'; Severity = 'Info' })
+        $c.High | Should -Be 0
+        $c.Medium | Should -Be 0
+        $c.Exposure | Should -Be 2
+    }
+    It 'still counts real indicators' {
+        $c = Get-FindingCounts @([pscustomobject]@{ Check = 'IIS log: staging request then range reply (IIS2Bleed pattern)'; Severity = 'High' }, [pscustomobject]@{ Check = 'web.config leak route'; Severity = 'Medium' }, [pscustomobject]@{ Check = 'Config or backup leak route'; Severity = 'Medium' })
+        $c.High | Should -Be 1
+        $c.Exposure | Should -Be 2
+    }
+    It 'only lists check names that the script really reports' {
+        foreach ($c in $ExposureChecks) { $Source | Should -Match ("Add-Finding '" + [regex]::Escape($c) + "'") -Because $c }
+    }
+    It 'counts exposure from the explicit EvidenceType property, not only the check name' {
+        $c = Get-FindingCounts @([pscustomobject]@{ Check = 'A name not in the list'; Severity = 'High'; EvidenceType = 'Exposure' })
+        $c.High | Should -Be 0
+        $c.Exposure | Should -Be 1
+    }
+    It 'classifies <Check> / <Sev> as <Type>' -ForEach @(
+        @{ Check = 'Patch'; Sev = 'High'; Type = 'Exposure' }
+        @{ Check = 'web.config leak route'; Sev = 'Medium'; Type = 'Exposure' }
+        @{ Check = 'Config or backup leak route'; Sev = 'Medium'; Type = 'Exposure' }
+        @{ Check = 'HTTP.sys protocol setting'; Sev = 'Info'; Type = 'Context' }
+        @{ Check = 'Unexpected restart: bugcheck 0x3B / 0x12E'; Sev = 'Medium'; Type = 'ExploitationAttempt' }
+        @{ Check = 'Process started by w3wp.exe (4688)'; Sev = 'High'; Type = 'PostExploitationActivity' }
+        @{ Check = 'New/changed web file'; Sev = 'Medium'; Type = 'PotentialExecutionArtifact' }
+        @{ Check = 'Some brand new check'; Sev = 'Info'; Type = 'Context' }
+    ) {
+        Get-DefaultEvidenceType $Check $Sev | Should -Be $Type
+    }
+}
+
+Describe 'Exit code (-ExitCode)' {
+    It 'returns <Code> for High=<High> Medium=<Medium> Exposure=<Exposure> gaps=<Gaps>' -ForEach @(
+        @{ High = 0; Medium = 0; Exposure = 0; Gaps = $false; Code = 0 }
+        @{ High = 0; Medium = 1; Exposure = 0; Gaps = $false; Code = 1 }
+        @{ High = 1; Medium = 3; Exposure = 1; Gaps = $true;  Code = 2 }
+        @{ High = 0; Medium = 0; Exposure = 1; Gaps = $true;  Code = 4 }
+        @{ High = 0; Medium = 0; Exposure = 0; Gaps = $true;  Code = 3 }
+    ) {
+        Get-HuntExitCode ([pscustomobject]@{ High = $High; Medium = $Medium; Exposure = $Exposure }) $Gaps | Should -Be $Code
+    }
+}
+
+Describe 'CSV formula guard' {
+    It 'prefixes <Text>' -ForEach @(@{ Text = '=1+1' }, @{ Text = '+cmd' }, @{ Text = '-2' }, @{ Text = '@SUM(A1)' }, @{ Text = '  =1' }) {
+        (Get-SafeCsvText $Text) | Should -Be ("'" + $Text)
+    }
+    It 'leaves normal text alone' {
+        (Get-SafeCsvText 'Client 203.0.113.5 requested') | Should -Be 'Client 203.0.113.5 requested'
+    }
+}
+
+Describe 'Log path resolution' {
+    BeforeAll {
+        $script:Map = Get-IisSiteMap ([xml]'<configuration><system.applicationHost><sites><site name="A" id="1"><application path="/"><virtualDirectory path="/" physicalPath="C:\sites\a" /><virtualDirectory path="/img" physicalPath="D:\img" /></application><application path="/shop"><virtualDirectory path="/" physicalPath="C:\sites\shop" /></application></site></sites></system.applicationHost></configuration>')
+    }
+    It 'resolves <Uri> on site <Site> to <Path>' -ForEach @(
+        @{ Site = 'W3SVC1'; File = ''; Uri = '/img/x.png'; Path = 'D:\img\x.png' }
+        @{ Site = 'W3SVC1'; File = ''; Uri = '/a/b.css'; Path = 'C:\sites\a\a\b.css' }
+        @{ Site = ''; File = 'C:\inetpub\logs\LogFiles\W3SVC1\u_ex261209.log'; Uri = '/shop/logo.png'; Path = 'C:\sites\shop\logo.png' }
+        @{ Site = 'W3SVC1'; File = ''; Uri = '/SHOP/Logo.png'; Path = 'C:\sites\shop\Logo.png' }
+    ) {
+        Resolve-LogUriPath $Map ([pscustomobject]@{ SiteId = $Site; File = $File; UriStem = $Uri }) | Should -Be $Path
+    }
+    It 'refuses <Name>' -ForEach @(
+        @{ Name = 'a parent path'; Site = 'W3SVC1'; Uri = '/../web.config' }
+        @{ Name = 'an encoded parent path'; Site = 'W3SVC1'; Uri = '/%2e%2e/web.config' }
+        @{ Name = 'a stream name'; Site = 'W3SVC1'; Uri = '/a.png::$DATA' }
+        @{ Name = 'an unknown site'; Site = 'W3SVC9'; Uri = '/x.png' }
+    ) {
+        Resolve-LogUriPath $Map ([pscustomobject]@{ SiteId = $Site; File = ''; UriStem = $Uri }) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'IIS log hunt' {
+    BeforeAll {
+        function New-Log([string[]]$Lines) {
+            $p = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.log')
+            [IO.File]::WriteAllLines($p, [string[]]$Lines)
+            $p
+        }
+        function Find-In([string[]]$Lines, [scriptblock]$SizeOf) { @(Find-Iis2BleedLogHit -Files (New-Log $Lines) -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf $SizeOf) }
+        $script:Pattern = 'IIS log: staging request then range reply (IIS2Bleed pattern)'
+        $script:Probe = 'IIS log: 8.3 short name of a protected file requested'
+        $script:h = '#Fields: date time s-ip cs-method cs-uri-stem cs-uri-query s-port cs-username c-ip cs(User-Agent) cs(Referer) sc-status sc-substatus sc-win32-status time-taken'
+        $script:Log = New-Log @(
+            '#Software: Microsoft Internet Information Services 10.0', $h
+            '2026-12-09 10:00:00 10.0.0.5 GET /iisstart.png - 443 - 203.0.113.5 python-httpx/0.28 - 200 0 0 3'
+            '2026-12-09 10:00:01 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.5 python-httpx/0.28 - 404 0 0 2'
+            '2026-12-09 10:00:02 10.0.0.5 GET /iisstart.png - 443 - 203.0.113.5 python-httpx/0.28 - 206 0 998 4'
+            '2026-12-09 10:05:00 10.0.0.5 GET /WEB~1.CON - 443 - 198.51.100.7 scanner - 404 0 2 1'
+            '2026-12-09 10:05:01 10.0.0.5 GET /PROGRA~1/ - 443 - 198.51.100.8 scanner - 404 0 2 1'
+            '2026-12-09 10:06:00 10.0.0.5 GET /video.mp4 - 443 - 192.0.2.10 Mozilla - 206 0 0 9'
+            '2026-12-09 10:07:00 10.0.0.5 GET /logo.png - 443 - 192.0.2.11 Mozilla - 206 0 998 9'
+            '2026-11-01 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 192.0.2.99 old - 404 0 0 1'
+        )
+        $script:Seen = @{}
+        $script:Rows = @(Find-Iis2BleedLogHit -Files $Log -SinceUtc ([datetime]::new(2026, 11, 21, 0, 0, 0, [DateTimeKind]::Utc)) -SeenFields $Seen)
+    }
+    It 'reports the short-name 404 followed by a 206 as High with High confidence (Win32 998)' {
+        $r = @($Rows | Where-Object Check -eq $Pattern)
+        $r.Count | Should -Be 1
+        $r[0].Severity | Should -Be 'High'
+        $r[0].Confidence | Should -Be 'High'
+        $r[0].Detail | Should -Match '203\.0\.113\.5'
+    }
+    It 'reports a protected short-name probe without a range reply as Medium' {
+        $r = @($Rows | Where-Object Check -eq $Probe)
+        $r.Count | Should -Be 1
+        $r[0].Detail | Should -Match '198\.51\.100\.7'
+    }
+    It 'counts other short-name requests as Info only' {
+        @($Rows | Where-Object { $_.Check -eq 'IIS log: 8.3 short-name or config requests' -and $_.Severity -eq 'Info' }).Count | Should -Be 1
+    }
+    It 'reports a lone 206 with Win32 998 as Medium' {
+        $r = @($Rows | Where-Object Check -eq 'IIS log: reply with Win32 status 998')
+        $r.Count | Should -Be 1
+        $r[0].Detail | Should -Match '192\.0\.2\.11'
+    }
+    It 'ignores ordinary partial content and lines before the window' {
+        ($Rows.Detail -join ' ') | Should -Not -Match '192\.0\.2\.10|192\.0\.2\.99'
+    }
+    It 'records the log fields it saw' {
+        $Seen.ContainsKey('sc-win32-status') | Should -BeTrue
+        $Seen.ContainsKey('cs-version') | Should -BeFalse
+    }
+    It 'gives Moderate confidence to a 206 minutes later without Win32 998' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.9 x - 404 0 0 1'
+            '2026-12-09 10:04:00 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1')
+        $r[0].Severity | Should -Be 'High'
+        $r[0].Confidence | Should -Be 'Moderate'
+    }
+    It 'does not correlate a 206 outside the window' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.9 x - 404 0 0 1'
+            '2026-12-09 11:00:00 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1')
+        @($r | Where-Object Severity -eq 'High').Count | Should -Be 0
+        @($r | Where-Object Check -eq $Probe).Count | Should -Be 1
+    }
+    It 'ignores a range reply that came before the staging request' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /movie.png - 443 - 203.0.113.9 x - 206 0 0 1'
+            '2026-12-09 10:00:20 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.9 x - 404 0 0 1')
+        @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
+        @($r | Where-Object Check -eq $Probe).Count | Should -Be 1
+    }
+    It 'does not correlate a short-name guess (Win32 2) or a request a "~" rule refused (404.5)' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /ABCDEF~1.CON - 443 - 203.0.113.9 x - 404 0 2 1'
+            '2026-12-09 10:00:10 10.0.0.5 GET /a.pdf - 443 - 203.0.113.9 x - 206 0 0 1'
+            '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.10 x - 404 5 0 1'
+            '2026-12-09 10:00:10 10.0.0.5 GET /a.pdf - 443 - 203.0.113.10 x - 206 0 0 1')
+        @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
+        @($r | Where-Object Check -eq $Probe).Count | Should -Be 2
+    }
+    It 'prefers the reply with Win32 998 over a nearer one without it' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.9 x - 404 0 0 1'
+            '2026-12-09 10:02:00 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1'
+            '2026-12-09 10:04:00 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 998 1')
+        $p = @($r | Where-Object Check -eq $Pattern)
+        $p[0].Confidence | Should -Be 'High'
+        $p[0].Detail | Should -Match '240 s later'
+    }
+    It 'correlates a split config requested by its real name (404.7)' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /machineKey.config - 443 - 203.0.113.9 x - 404 7 0 1'
+            '2026-12-09 10:00:05 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1')
+        $p = @($r | Where-Object Check -eq $Pattern)
+        $p.Count | Should -Be 1
+        $p[0].Confidence | Should -Be 'High'
+    }
+    It 'treats a real-name config request that was not refused as ordinary' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /web.config - 443 - 203.0.113.9 x - 404 8 0 1'
+            '2026-12-09 10:00:05 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1')
+        @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
+    }
+    It 'reports the POST to an .aspx page that follows the reply' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.9 x - 404 0 0 1'
+            '2026-12-09 10:00:01 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 998 1'
+            '2026-12-09 10:00:02 10.0.0.5 POST /Default.aspx - 443 - 203.0.113.9 x - 302 0 0 1')
+        @($r | Where-Object Check -eq $Pattern)[0].Detail | Should -Match 'POST.*Default\.aspx'
+    }
+    It 'lowers a private c-ip without a marker to Medium / Low (proxy or load balancer)' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 10.0.0.9 x - 404 0 0 1'
+            '2026-12-09 10:00:05 10.0.0.5 GET /a.png - 443 - 10.0.0.9 x - 206 0 0 1')
+        $p = @($r | Where-Object Check -eq $Pattern)
+        $p[0].Severity | Should -Be 'Medium'
+        $p[0].Confidence | Should -Be 'Low'
+        $p[0].Detail | Should -Match 'X-Forwarded-For'
+    }
+    It 'uses X-Forwarded-For behind a proxy to keep clients apart' {
+        $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'
+            '2026-12-09 10:00:00 GET /WEB~1.CON 10.0.0.9 203.0.113.50 404 0 0'
+            '2026-12-09 10:00:05 GET /a.png 10.0.0.9 198.51.100.60,+10.0.0.8 206 0 0')
+        @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
+        @($r | Where-Object Check -eq $Probe)[0].Detail | Should -Match '203\.0\.113\.50'
+    }
+    It 'does not let a public client pick its identity with X-Forwarded-For' {
+        $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'
+            '2026-12-09 10:00:00 GET /WEB~1.CON 203.0.113.9 1.1.1.1 404 0 0'
+            '2026-12-09 10:00:05 GET /a.png 203.0.113.9 2.2.2.2 206 0 0')
+        @($r | Where-Object Check -eq $Pattern).Count | Should -Be 1
+    }
+    It 'does not match a client whose address only contains the prober address' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 98.51.100.1 x - 404 0 0 1'
+            '2026-12-09 10:00:05 10.0.0.5 GET /a.png - 443 - 198.51.100.1 x - 206 0 998 1')
+        @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
+    }
+    It 'flags a 206 larger than the file on disk' {
+        $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip sc-status sc-substatus sc-win32-status sc-bytes'
+            '2026-12-09 10:00:00 GET /logo.png 198.51.100.20 206 0 0 30000'
+            '2026-12-09 10:00:01 GET /logo.png 198.51.100.21 206 0 0 9000') { 10000 }
+        $o = @($r | Where-Object Check -eq 'IIS log: 206 larger than the file')
+        $o.Count | Should -Be 1
+        $o[0].Detail | Should -Match '198\.51\.100\.20'
+    }
+    It 'flags four 206 responses for one small static file within a minute, unless the file is too large to be a vehicle' {
+        $lines = @('#Fields: date time cs-method cs-uri-stem c-ip sc-status sc-substatus sc-win32-status'
+            '2026-12-09 10:00:00 GET /favicon.ico 198.51.100.30 206 0 0', '2026-12-09 10:00:10 GET /favicon.ico 198.51.100.30 206 0 0'
+            '2026-12-09 10:00:20 GET /favicon.ico 198.51.100.30 206 0 0', '2026-12-09 10:00:30 GET /favicon.ico 198.51.100.30 206 0 0'
+            '2026-12-09 10:00:00 GET /hero.jpg 198.51.100.31 206 0 0', '2026-12-09 10:05:00 GET /hero.jpg 198.51.100.31 206 0 0')
+        $b = @(Find-In $lines | Where-Object Check -eq 'IIS log: repeated 206 for one small static file')
+        $b.Count | Should -Be 1
+        $b[0].Detail | Should -Match '198\.51\.100\.30'
+        @(Find-In $lines { 1MB } | Where-Object Check -eq 'IIS log: repeated 206 for one small static file').Count | Should -Be 0
+    }
+    It 'does not correlate a 200 with Win32 998 (one community lab), but reports it as Medium' {
+        $r = Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.9 x - 404 0 0 1'
+            '2026-12-09 10:00:05 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 200 0 998 1')
+        @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
+        @($r | Where-Object Check -eq $Probe).Count | Should -Be 1
+        @($r | Where-Object Check -eq 'IIS log: reply with Win32 status 998').Count | Should -Be 1
+    }
+    It 'flags a logged Range header with the trigger shape (custom field)' {
+        $r = Find-In @('#Fields: date time s-ip cs-method cs-uri-stem c-ip sc-status sc-win32-status Range'
+            '2026-12-09 10:00:00 10.0.0.5 GET /a.png 203.0.113.7 206 0 bytes=99710-,512-'
+            '2026-12-09 10:00:01 10.0.0.5 GET /b.mp4 203.0.113.8 206 0 bytes=0-1023')
+        $t = @($r | Where-Object Check -eq 'IIS log: Range header with the IIS2Bleed trigger shape')
+        $t.Count | Should -Be 1
+        $t[0].Detail | Should -Match '203\.0\.113\.7'
+    }
+    It 'maps columns by name, whatever the field order' {
+        $r = Find-In @('#Fields: sc-win32-status sc-status c-ip cs-uri-stem cs-method time date'
+            '0 404 203.0.113.9 /WEB~1.CON GET 10:00:00 2026-12-09'
+            '998 206 203.0.113.9 /a.png GET 10:00:02 2026-12-09')
+        @($r | Where-Object Severity -eq 'High').Count | Should -Be 1
+    }
+    It 'returns nothing for an unreadable path without throwing' {
+        { Find-Iis2BleedLogHit -Files (Join-Path $TestDrive 'missing.log') -SinceUtc ([datetime]::MinValue) -SeenFields @{} } | Should -Not -Throw
+    }
+}

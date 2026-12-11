@@ -1,1 +1,228 @@
-# Valystrum-IIS2Bleed-Hunt
+# Valystrum IIS2Bleed Hunt
+
+Read-only PowerShell exposure check and hunt script for **CVE-2026-145705 ("IIS2Bleed")**, the HTTP.sys
+out-of-bounds read over HTTP/2 and HTTP/3 that can leak an IIS `web.config`, including an explicit ASP.NET
+`machineKey`.
+
+The script checks a Windows IIS server for whether it is exposed, which secrets the published routes can
+leak, and the traces an attack leaves: a staging request followed by a 206 in the IIS logs, HTTP.sys crash
+bugchecks, ViewState payloads and processes started by `w3wp.exe`. It uses Microsoft's fixed builds and the
+detection guidance of the researchers, Kudelski, Elastic and others (December 8–11, 2026; the full list is
+in [docs/SOURCES.md](docs/SOURCES.md)). It changes nothing on the server. Its only output is a CSV report.
+
+[![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Open source under the MIT License. Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## About the vulnerability
+
+| | |
+|---|---|
+| CVE | CVE-2026-145705 ("IIS2Bleed") |
+| Severity | Microsoft: CVSS 7.5, Important, CWE-125 (out-of-bounds read), information disclosure. The researchers rate the full chain on IIS 9.8. |
+| Affected | HTTP.sys on Windows Server 2019, 2022, 2025, Windows 10 1809 / 21H2 / 22H2, Windows 11 24H2 to 26H2 and 26H1, when HTTP/2 or HTTP/3 is on (HTTP/2 is on by default for HTTPS on IIS 10). |
+| No fix listed | Windows Server 2016, Windows 11 23H2 and older releases: Microsoft lists no row, and Truesec says they cannot be cleared. |
+| Fixed | December 8, 2026 Windows cumulative update (also in the December 10 out-of-band IIS update) |
+| Exploited | Microsoft: No (as of revision 1). Not in CISA KEV on 2026-12-11. Third-party proofs of concept that leak `web.config` and keys are public; honeypots report probing. No indicators are published. |
+
+**How it works.** A request over HTTP/2 or HTTP/3 with two byte ranges, the first starting at the end of the
+file, makes HTTP.sys build a multipart 206 reply with one part too many. That part reads past a cached static
+file into the IIS file cache of `w3wp.exe`. If the attacker first requests `web.config` by its 8.3 short name
+(for example `WEB~1.CON`), IIS loads it into that cache before answering 404, and the over-read returns it.
+Split config files and backups work the same way by their real name (IIS answers 404.7 or 404.3), and so do
+the source of `.aspx` pages and files behind authentication. With an explicit `machineKey` from such a file,
+the attacker can forge ViewState and run code as the application pool. The researchers needed 39 requests and
+about one second against a lab DNN site. Other programs that use HTTP.sys with range support can leak their
+own memory too.
+
+**Patching does not invalidate a key that already leaked.** Patch (or turn off HTTP/2 and HTTP/3), then
+rotate explicit machine keys and connection-string passwords on any server that was reachable before.
+
+### Related IIS bugs from the same week
+
+| CVE | What | Tool |
+|---|---|---|
+| CVE-2026-142748 ("NemesIIS") | Pre-authentication RCE in classic ASP.NET; mass-exploited | [Valystrum NemesIIS Hunt](https://github.com/valystrum/Valystrum-NemesIIS-Hunt) |
+| CVE-2026-105519 | IIS path-equivalence bypass; exploited; out-of-band Windows update on December 10 | Its update also contains the IIS2Bleed fix, so step 1 accepts it |
+
+## What it checks
+
+| Step | Area | Examples |
+|---|---|---|
+| 1 | Patch status | Windows revision (UBR) against Microsoft's fixed revision for the build, builds with no fix listed, pending restart |
+| 2 | Attack surface | `EnableHttp2Tls`, `EnableHttp2Cleartext`, `EnableHttp3`, `EnableAltSvc` in HTTP.sys; HTTPS bindings and their `DisableHTTP2` / `DisableQUIC` flags |
+| 3 | What can leak | Every `web.config`, split `.config` file and backup (`.bak`, `.old`, `.orig`) under the IIS sites: explicit `machineKey` (also through `configSource`), connection strings with a password, and whether a route reaches it: the 8.3 short name of `web.config` (closed by `runAllManagedModulesForAllRequests` or a `~` deny rule), the real name of the others, the 256 KB cache limit, hidden segments |
+| 4 | IIS logs | A staging request (protected short name answered 404, or a split config / backup answered 404.7 / 404.3) followed by a 206 to the same client, with any POST to an `.aspx` page after it; short-name probes; replies with Win32 status 998; 206 responses larger than the file on disk; bursts of 206 responses for one small static file; a logged `Range` header with the trigger shape |
+| 5 | Crashes | System event 1001 and kernel dumps with bugcheck 0x3B or 0x12E (the HTTP.sys crash path) |
+| 6 | Use of a leaked key | ViewState events (1316): payloads that decode to gadget types, commands or an assembly, and the failure reason; processes started by `w3wp.exe` (4688, Sysmon, running); new or changed web files |
+
+The detection patterns are in [docs/IOCS.md](docs/IOCS.md). **Where every check comes from, how it was
+checked, and where the sources disagree is in [docs/SOURCES.md](docs/SOURCES.md).**
+
+## Requirements
+
+- Windows Server 2016 or later (or Windows 10/11), with or without IIS. Without IIS, steps 1 and 2 still
+  apply: other programs that use HTTP.sys can leak their own memory.
+- Windows PowerShell 5.1 or PowerShell 7, **64-bit**
+- Run **as Administrator** (Security log, all `web.config` files, HKLM)
+
+Optional, but it improves coverage if it was enabled **before** the attack: the IIS log fields
+`sc-substatus` and `sc-win32-status` (on by default), bytes sent `sc-bytes`, the protocol version field
+`cs-version`, custom IIS log fields for the `Range` request header and, behind a proxy or load balancer,
+`X-Forwarded-For`; process creation auditing (4688) or Sysmon.
+
+## Usage
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\src\Valystrum-IIS2Bleed-Hunt.ps1
+```
+
+Options:
+
+```powershell
+# Hunt from an earlier date and write the report to C:\IR
+.\src\Valystrum-IIS2Bleed-Hunt.ps1 -Since '2026-11-01' -OutDir C:\IR
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `-Since` | `2026-11-21` | Start of the hunt window: the day the bug was first reported to Microsoft. Five researchers found it independently, so a quiet leak before the December 8 fix cannot be ruled out. |
+| `-OutDir` | current folder | Where the CSV report is written |
+| `-ExitCode` | off | Set the exit code for RMM tools (see below) |
+
+To run it on several servers:
+
+```powershell
+$servers = 'web01','web02'
+Invoke-Command -ComputerName $servers -FilePath .\src\Valystrum-IIS2Bleed-Hunt.ps1 -ArgumentList '2026-11-21','C:\Windows\Temp'
+```
+
+## Output
+
+Findings are printed in colour and saved to
+`Valystrum-IIS2Bleed-Hunt_<SERVER>_<yyyyMMdd-HHmmss>.csv` with the columns
+`Severity, Check, Detail, Host, Tool, EvidenceType, Confidence, RuleId`, the same columns as Valystrum
+NemesIIS Hunt, so the two reports can be merged. `EvidenceType` separates exposure from an exploitation
+attempt from post-exploitation activity, and `Confidence` (Low/Moderate/High) rates the strength of the
+evidence, not the probability of compromise.
+
+| Severity | Meaning | Action |
+|---|---|---|
+| **High** | The published exploitation pattern, or a strong post-exploitation artifact | Investigate urgently (high-urgency, not proof) |
+| **Medium** | Suspicious, or a single-vendor pattern | Review manually |
+| **Info** | Context (settings, files scanned, secrets present) | None |
+
+Patch and configuration findings (no fix, HTTP/2 or HTTP/3 on without the fix, a config or backup file whose
+secrets a route can reach) are counted as **Exposure** in the summary: they mean the server can be reached, not
+that it was attacked. The summary lists the explicit machine keys to rotate and the coverage gaps (not elevated,
+no IIS logs read, log files that could not be opened, logs not in W3C format, key log fields not logged, no 4688
+events).
+
+The report never contains secret values, only which kind of secret was found and where. Passwords in command
+lines (`-P`, `password=`, `net user`) are replaced by `<redacted>`.
+
+### Exit codes for RMM tools
+
+Add `-ExitCode` and run the script with `powershell.exe -File` (not `Invoke-Command -FilePath`, which drops the code):
+
+| Code | Meaning |
+|---|---|
+| 0 | No indicators, not exposed, everything could be read |
+| 1 | Medium indicators: review |
+| 2 | High indicators: investigate urgently (not proof) |
+| 3 | No indicators, but something could not be read (see the coverage gaps) |
+| 4 | No indicators, but exposed: no fix with HTTP/2 or HTTP/3 on, or a secret the route can leak |
+
+An indicator outranks exposure, and exposure outranks a coverage gap. Without `-ExitCode` the exit code is unchanged.
+
+## If there are High findings
+
+1. **Preserve** IIS and HTTPERR logs, the Application log (event 1316 holds the ViewState payload), crash
+   dumps (`C:\Windows\MEMORY.DMP`, `C:\Windows\Minidump`) and the web roots **before** changing anything.
+2. **Close the leak**: install the December Windows cumulative update and restart. If you cannot patch yet,
+   set `EnableHttp2Tls`, `EnableHttp2Cleartext` and `EnableHttp3` to `0` under
+   `HKLM\SYSTEM\CurrentControlSet\Services\HTTP\Parameters` and restart (this breaks gRPC and other
+   HTTP/2-only clients). A key rotated while the over-read still works can be read again.
+3. **Rotate** every explicit `machineKey` the summary lists (on a web farm, set the same new key on every
+   node) and the connection-string passwords. Old ViewState and forms-authentication tickets stop validating.
+4. **Investigate**: if `w3wp.exe` started processes or new web files appeared, key rotation is not enough.
+   Investigate the server as a likely compromise and run a full post-exploitation sweep, for example
+   [Valystrum NemesIIS Hunt](https://github.com/valystrum/Valystrum-NemesIIS-Hunt).
+
+## Limitations
+
+- **A leak leaves little trace.** No High findings is not proof that no key leaked. The 206 status shows a
+  partial response was sent, not which bytes. The `Range` header is not in IIS logs by default.
+- **A leaked key can be used without a trace here.** A forged forms-authentication cookie shows up as an
+  ordinary 200 (Elastic lab). Event 1316 is written only when ASP.NET health monitoring sends it to the event
+  log, and an encrypted ViewState payload shows no markers until it is decrypted with the key.
+- One lab reports malformed range replies logged as 200, not 206. The correlation follows the published
+  pattern (206); a 200 with Win32 status 998 is still reported as Medium.
+- 8.3 enumeration scanners send short-name requests all the time. Alone they are Medium (a protected short
+  name) or Info; only the 206 that follows makes them High. A short-name guess (Win32 status 2) or a request a
+  `~` rule refused (404.5) cannot have cached the file and is never correlated.
+- Behind a reverse proxy or load balancer every client shares one `c-ip`. Without an `X-Forwarded-For` log
+  field, a match from a private `c-ip` is reported as Medium with Low confidence unless the reply carries a
+  marker (Win32 998, or larger than the file).
+- The "206 larger than the file" check compares with the file's size today, so a file changed since can
+  cause it. Files under the server's request-filtering hidden segments (`bin`, `App_Data`) are taken as
+  unreachable.
+- Fixed builds come from Microsoft's MSRC update guide. On Server 2025 and Windows 11 24H2 and later, the
+  lower hotpatch revision is used as the threshold.
+- Patch-diff analysis (PenTestIT) says the fix is gated by a Windows feature flag, and that an override could
+  bring back the old code. Neither the feature ID nor a registry path is confirmed, so the script does not
+  check for it.
+- A global `runAllManagedModulesForAllRequests` or `~` deny rule in `applicationHost.config` is taken to
+  cover every site; `<location>` scoping is not parsed.
+- The bugcheck check reads the English event text, and 0x3B and 0x12E also have unrelated causes. A
+  successful leak with large parts does not crash.
+- No vendor has published IPs, user agents or hashes for IIS2Bleed, so the script has none. The default user
+  agents of public tools are named only in a summary of their code, so they are not checked either.
+
+## Repository layout
+
+```
+src/Valystrum-IIS2Bleed-Hunt.ps1   the hunt script
+tests/Hunt.Tests.ps1               Pester tests (build map, patterns, config parsing, IIS log hunt, ViewState, redaction)
+docs/IOCS.md                       detection patterns, fixed builds and workaround, with sources
+docs/SOURCES.md                    every source, how it was checked, where sources disagree
+.github/workflows/ci.yml           PSScriptAnalyzer + Pester on Windows
+CONTRIBUTING.md  CODE_OF_CONDUCT.md  CHANGELOG.md  SECURITY.md  LICENSE
+.github/ISSUE_TEMPLATE/            bug report, new indicator, feature request
+.github/pull_request_template.md
+```
+
+## Development
+
+```powershell
+Install-Module Pester -MinimumVersion 5.5 -Scope CurrentUser -Force
+Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+Invoke-ScriptAnalyzer -Path .\src -Settings .\PSScriptAnalyzerSettings.psd1
+Invoke-Pester .\tests -Output Detailed
+```
+
+## Contributing
+
+New detections, false-positive reports and fixes are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md)
+first: every pattern needs a public source, and pull requests must keep the script read-only.
+Report vulnerabilities in this tool privately, as described in [SECURITY.md](SECURITY.md).
+
+## Sources
+
+- Microsoft Security Update Guide: CVE-2026-145705 (read through the update guide API and the December 2026 CVRF)
+- Equixly: [IIS2Bleed (CVE-2026-145705): how an HTTP.sys crash became RCE on IIS](https://equixly.com/blog/2026/12/08/iis2bleed-cve-2026-145705-how-an-http-sys-crash-became-rce-on-iis/) and the researchers' site [iis2bleed.com](https://iis2bleed.com/)
+- Kudelski Security: [IIS2Bleed](https://kudelskisecurity.com/research/iis2bleed)
+- Elastic Security Labs: [Detecting NemesIIS and iis2bleed](https://www.elastic.co/security-labs/threat-command/nemesiis-iis2bleed-detection) and its [detection rule](https://github.com/elastic/detection-rules/blob/main/rules/windows/initial_access_iis_http_sys_iis2bleed_memory_disclosure.toml)
+- Truesec: [IIS2Bleed (CVE-2026-145705)](https://www.truesec.com/hub/blog/iis2bleed-cve-2026-145705)
+- Mandiant: [Exploitation of KnowledgeDeliver via ViewState deserialization](https://cloud.google.com/blog/topics/threat-intelligence/knowledgedeliver-viewstate-deserialization-vulnerability) (how to read event 1316)
+- Every other source, and where they disagree: [docs/SOURCES.md](docs/SOURCES.md)
+
+## License
+
+Copyright (c) 2026 Valystrum and contributors. Released under the [MIT License](LICENSE).
+
+The software comes with no warranty: no findings does not guarantee a system is clean or that no key leaked.

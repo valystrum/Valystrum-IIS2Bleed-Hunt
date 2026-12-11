@@ -1,0 +1,15 @@
+name: Feature request
+description: Suggest a new check or improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What should the script detect or do?
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence source
+      description: Which log, file or setting holds the evidence, and does it need auditing enabled?

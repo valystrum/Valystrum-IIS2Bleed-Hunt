@@ -1,0 +1,12 @@
+# Hunt reports contain host-specific security data: never commit them
+*.csv
+Valystrum-IIS2Bleed-Hunt_*.csv
+
+# Test / editor output
+TestResults/
+testResults.xml
+*.log
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

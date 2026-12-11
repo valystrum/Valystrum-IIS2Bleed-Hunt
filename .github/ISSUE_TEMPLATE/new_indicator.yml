@@ -1,0 +1,31 @@
+name: New indicator
+description: Propose a new IoC or detection pattern for IIS2Bleed
+labels: [indicator]
+body:
+  - type: dropdown
+    id: type
+    attributes:
+      label: Indicator type
+      options: [IP address, Domain / URL, File hash, File path / name, Command line, IIS log pattern, Event ID, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: indicator
+    attributes:
+      label: Indicator (defanged)
+      placeholder: "203.0.113[.]5"
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: What it was used for (C2, payload, persistence, ...).
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Public source (URL) and date
+    validations:
+      required: true

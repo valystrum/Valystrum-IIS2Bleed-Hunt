@@ -1,0 +1,151 @@
+# Sources and how they are checked
+
+This page lists every source behind the checks in this repository, how each one is used, and the rules for
+trusting it. Nothing here was taken from memory or from a single summary: each page, API response or file
+was fetched and compared with the script.
+
+**Last verified: 2026-12-11** (version 1.0.0; MSRC revision 1 of CVE-2026-145705 and revision 2 of
+CVE-2026-105519, the CISA KEV feed released 2026-12-11 20:18 UTC). The situation changes quickly. Check the
+pages below for newer guidance, and see [CONTRIBUTING.md](../CONTRIBUTING.md) to add it.
+
+## Trust rules
+
+1. **Patch data comes from Microsoft only.** Fixed builds and KB numbers are from the MSRC update guide API
+   and the December 2026 CVRF document, not from vendor blogs. Where a blog disagrees with MSRC, MSRC wins.
+2. **Behaviour checks need a source that observed or reproduced the behaviour** (the researchers, a vendor
+   lab, a vendor detection rule). A check backed by one source only is reported as **Medium**, not High.
+3. **Indicators (IPs, domains, hashes, user agents) need a first-hand vendor list.** None exists for
+   IIS2Bleed, so the script has none. Honeypot counts without published addresses are context only.
+4. **Community repositories** (detection kits, scanners, proofs of concept) are corroboration, never the
+   only source of a check. Exploit code was not run or downloaded; only READMEs and defensive summaries
+   were read.
+5. **Disagreements stay visible.** They are listed below, not smoothed over.
+
+## Primary source
+
+| Source | Used for |
+|---|---|
+| Microsoft MSRC: CVE-2026-145705, read through the update guide API (`api.msrc.microsoft.com/sug/v2.0`, vulnerability and affectedProduct) and the CVRF document `2026-Dec` (document revision 2366 of 2026-12-11) | Title "HTTP.sys Information Disclosure Vulnerability", CVSS 7.5 (`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`), CWE-125, Important, **Exploited: No**, **Publicly disclosed: No**, "Exploitation Less Likely", revision 1 of 2026-12-08 (the only revision), the FAQ ("could view heap memory from a privileged process running on the server"), no mitigations or workarounds listed, the 22 affected-product rows with KB and fixed build, and the acknowledgements (including Pietro Foroni with HWG Sababa) |
+| Microsoft MSRC: CVE-2026-105519, same API (revision 2 of 2026-12-11) | The out-of-band KBs and fixed builds of December 10; their CVRF supersedence of the December 8 KBs; every OOB revision is 2 to 5 above the IIS2Bleed revision on the same build (a test keeps that true) |
+| [CISA KEV feed](https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json) (catalog 2026.12.11, released 2026-12-11 20:18 UTC, 1826 entries) | CVE-2026-145705 is **not** in the catalog. Context only |
+
+## The researchers
+
+Discovered by Pietro Foroni (HWG Sababa), reported to Microsoft on 2026-11-21, published on 2026-12-08, and
+weaponized together with Daniele Farronato (HWG Sababa) and Alessio Dalla Piazza (Equixly).
+
+| Source | Used for |
+|---|---|
+| [Equixly: How an HTTP.sys crash became RCE on IIS](https://equixly.com/blog/2026/12/08/iis2bleed-cve-2026-145705-how-an-http-sys-crash-became-rce-on-iis/) (2026-12-08) | Mechanism (range count copied before the unsatisfiable range is dropped; HTTP/1.1 not affected); the w3wp.exe file cache; the `web.config` 8.3 short-name route; the extra part "as long as the whole file" (the oversize check); parts of 2 KB or less crash with 0x3B, larger parts leak without a crash; the primed chain (two GETs of a static file, two `GET /WEB~1.CON`, one ranged GET); request counts (45 for a full `web.config`, 36 in 0.3 s for the DNN key, 39 for code execution in about one second); the 9.8 vector; the registry workaround ("the only mitigation that stops both the over-read and the crash"); "every http.sys build we examined had the bug"; "the update does not invalidate a key that already leaked" |
+| [iis2bleed.com](https://iis2bleed.com/) (`#tech`, `#fix`, the lab and build tables) | Files up to 256 KB are cached (on their second request); vehicles of 4 KB to 256 KB; seven over-reads from 256 B to 12,288 B in the DNN case, then a POST to `/Default.aspx` answered 302; Win32 status 0 for an existing short name and 2 for a guess; the 404.7 (split config by real name), 404.3 (backup) and 404.5 (`~` rule) sub-statuses; `runAllManagedModulesForAllRequests` and the `~` deny rule close only the `web.config` route; the list of what leaks and what does not (see [IOCS.md](IOCS.md)); "the bug also affects other http.sys applications that send memory buffers with range processing enabled"; bugchecks 0x3B and 0x12E, "either crash can be triggered by one unauthenticated request"; the tested builds (20348.5866, 26100.7309, 26100.9974, 29712.1000; 20348.4294 by code analysis); auto-generated keys are stored outside `web.config`; rotate only after the leak is closed |
+
+## Detection and guidance sources
+
+| Source | Used for |
+|---|---|
+| [Elastic Security Labs](https://www.elastic.co/security-labs/threat-command/nemesiis-iis2bleed-detection) (2026-12-09) and its rule [`initial_access_iis_http_sys_iis2bleed_memory_disclosure`](https://github.com/elastic/detection-rules/blob/main/rules/windows/initial_access_iis_http_sys_iis2bleed_memory_disclosure.toml) (rule id `7cda86e1-87f3-4a0b-9e62-82c26f75b913`, updated 2026-12-09) | The log rule: GET with a 404 and Win32 0 on `*~?.*` / `*~??.*`, a 206 with Win32 998 from the same client within ±30 s; its false positives (scanners, pentests, short-name scanners that stop at the 404, video and download clients); the Range-field hunt (`bytes=<a>-,<b>-`, `a > b > 0`) and how to log the `Range` header; "Standard IIS access logging does not record the Range request header" |
+| [Elastic: NemesIIS post-exploitation hunting](https://www.elastic.co/security-labs/threat-command/nemesiis-post-exploitation-hunting-iis) (2026-12-10) | "IIS2Bleed exposed the complete explicit machine key" in its lab; a stolen validation key "can still forge authentication cookies" and sign ViewState; a forged-cookie replay "appeared as an ordinary IIS 200 and generated no endpoint process tree" (a Limitation); ViewState under an old key gave HTTP 500 and event 1316 with detail 50204 "Viewstate was invalid" (why that reason stays Medium); "A negative result does not establish that a server was never compromised" |
+| [Kudelski Security](https://kudelskisecurity.com/research/iis2bleed) (2026-12-09) | Preconditions; what leaks and what does not; the registry workaround and per-binding `sslFlags` 4 / 16 ("only changed bindings are covered"); `Get-HotFix` can be empty, check the build; restart required except for hotpatch KBs; the hunting window (from 2026-12-08, optionally 2026-11-21) |
+| [Truesec](https://www.truesec.com/hub/blog/iis2bleed-cve-2026-145705) (2026-12-09, updated 2026-12-10) | Server 2016 and Windows 11 23H2 "not confirmed" and "can not be cleared"; a public PoC shows the `web.config` and key leak without RCE |
+| [HoneyLabs](https://honeylabs.net/blog/iis2bleed-cve-2026-145705-http-sys-iis) (live, to 2026-12-11) | The 404-then-206 correlation within about 10 minutes; System event 1001 with bugcheck 0x3B; no exploit attempt on its honeypots in the three days after release; its lab notes repository (below) |
+| [Blumira](https://www.blumira.com/blog/iis2bleed-cve-2026-145705-blumira-sees-active-exploitation-of-iis-servers) (to 2026-12-10) | "We still haven't seen IIS2Bleed (CVE-2026-145705) exploited"; the short-name-then-206 detection; w3wp.exe child processes |
+| [PenTestIT patch diff](https://pentestit.com/iis2bleed-cve-2026-145705-http-sys-patch-diff/) (2026-12-10, updated 2026-12-11) | Confirms the fix (the range count is read again after the adjust call); bugchecks 0x3B / 0x12E; the 5-minute Sigma window; the feature-flag note and the tool user agents (both under "Not used") |
+| [Cisco Talos](https://blog.talosintelligence.com/cve-2026-142748-nemesiis-exploitation/) (2026-12-09, updated 2026-12-10) and [Snort 3 SID 1:301788](https://snort.org/rule_docs/1-301788) | "Talos has not observed in-the-wild exploitation of this vulnerability yet"; short-name 404 then 206; repeated 0x3B bugchecks; the network rule for a multipart reply whose `Content-Range` ends below its start (IOCS.md, network) |
+| [Lupovis](https://www.lupovis.io/blog/iis2bleed-cve-2026-145705-audit-check-or-attack) (2026-12-10) | The audit check and the primed exploit sequence, including the POST to an `.aspx` page with a forged `__VIEWSTATE`; the HTTP/1.1 two-range lookalike `bytes=0-64,1000000000-1000000064` is not IIS2Bleed and a rule on any comma in `Range` gives false positives; log the `Range` header and the protocol version |
+| [Previdian](https://blog.previdian.com/iis2bleed-cve-2026-145705-what-we-know-so-far/) (2026-12-09, updated 2026-12-11) and its [CVE page](https://previdian.com/CVE-2026-145705) | Honeypot probing from 2026-12-10: 61 observations from seven addresses, with Range headers on favicons and images; "These observations do not establish successful memory disclosure"; no addresses, user agents or Range values published (the CVE page shows other totals and keeps the values behind a paid tier). Context only |
+| [Indusface](https://www.indusface.com/blog/cve-2026-145705-iis2bleed-microsoft-iis-memory-leak/) (2026-12-09 to 2026-12-11) | More than 21,000 requests for `web.config` and other configuration files on 2026-12-09 (config requests in general, not shown to be IIS2Bleed); its WAF rules block multi-range requests, encoded short names and backup config copies. Context: why short-name probes alone stay Medium or Info |
+| [Orca](https://orca.security/resources/blog/iis2bleed-windows-http-sys-flaw-chains-memory-leak-into-unauthenticated-rce-on-iis-servers/), [CSA](https://labs.cloudsecurityalliance.org/research/csa-research-note-nemesiis-iis2bleed-aspnet-rce-20261209-csa/), [Stingrai](https://www.stingrai.io/blog/iis2bleed-cve-2026-145705-http-sys-check-fix), [Security Affairs](https://securityaffairs.com/205069/hacking/iis2bleed-how-an-http-2-crash-in-windows-became-remote-code-execution-on-iis.html), [SOC Prime](https://socprime.com/blog/cve-2026-145705-iis2bleed-vulnerability-enables-information-disclosure-and-remote-code-execution-on-microsoft-iis-servers/) | Cross-checks of the preconditions, the workaround and the exploitation status; `machineKey` via `configSource` (Stingrai); the `cs-version` field is off by default (Stingrai); search for processes spawned by `w3wp.exe` (CSA) |
+
+## ViewState forensics (step 6)
+
+These sources describe forged ViewState in general (stolen or public keys), not IIS2Bleed in particular. They
+set what event 1316 means and which markers a logged payload shows.
+
+| Source | Used for |
+|---|---|
+| [Mandiant: KnowledgeDeliver ViewState deserialization](https://cloud.google.com/blog/topics/threat-intelligence/knowledgedeliver-viewstate-deserialization-vulnerability) (2026-05-25) | Event 1316 from `ASP.NET 4.0.30319.0`: "Viewstate was invalid" means integrity checks passed and deserialization was attempted; "failed integrity check" may be an attempt with a wrong key; payloads in the event decrypted with the server's keys; `cmd.exe /c`, `whoami`, `powershell.exe` and `icacls` as children of `w3wp.exe` |
+| [Mandiant: Sitecore ViewState zero-day](https://cloud.google.com/blog/topics/threat-intelligence/viewstate-deserialization-zero-day-vulnerability) (2025-09-03) | Event 1316 "Event code: 4009" with the full payload in `PersistedState` (27,760 bytes, not truncated); the payload decrypted to an embedded .NET assembly; the first POST answered 302, later ones 200 |
+| Huntress: [CentreStack CVE-2025-30406](https://www.huntress.com/blog/cve-2025-30406-critical-gladinet-centrestack-triofox-vulnerability-exploited-in-the-wild) (2025-04-14), [CVE-2025-11371](https://www.huntress.com/blog/gladinet-centrestack-triofox-local-file-inclusion-flaw) (2025-10-09) and [insecure cryptography](https://www.huntress.com/blog/active-exploitation-gladinet-centrestack-triofox-insecure-cryptography-vulnerability) (2025-12-10) | "Decoding the Base64 found in the event log will reveal the command attempted"; event 1316 carries the attacker's address; PowerShell started by `w3wp.exe` |
+| [Unit 42: GoldMelody](https://unit42.paloaltonetworks.com/initial-access-broker-exploits-leaked-machine-keys/) (2025-07-08) | A .NET assembly loaded from the `__VIEWSTATE` parameter; ViewState failures logged as 1316; POST bodies are rarely logged; "Without proper telemetry, View State deserialization attacks are virtually invisible" |
+| [Kudelski: persistent exploitation of ASP.NET components](https://kudelskisecurity.com/research/persistent-exploitation-of-asp-net-components-fuels-remote-code-execution-attacks) (2025-07-07) | Event 1316 with event code 4009; the `ActivitySurrogateSelector` gadget (seen in a PDB path of the loaded assembly) |
+| [zeroed.tech: View State, the unpatchable IIS forever day](https://zeroed.tech/blog/viewstate-the-unpatchable-iis-forever-day-being-actively-exploited/) (single-author blog) | Base64-decode `PersistedState` to see the payload ("a call to CMD visible in the middle"); the `TextFormattingRunProperties` gadget. Corroboration only |
+| Microsoft Learn: [WebEventCodes.AuditInvalidViewStateFailure](https://learn.microsoft.com/dotnet/api/system.web.management.webeventcodes.auditinvalidviewstatefailure), [WebViewStateFailureAuditEvent](https://learn.microsoft.com/dotnet/api/system.web.management.webviewstatefailureauditevent), [a sample 1316 event](https://learn.microsoft.com/archive/blogs/tess/a-case-of-invalid-viewstate) | 4009 = AuditInvalidViewStateFailure ("an attempt to tamper with view state or its reuse from another machine with a different key"); the event fields (Request path, User host address, Client IP, Port, User-Agent, PersistedState, Referer, Path) and detail code 50203 for a failed integrity check |
+
+## Microsoft documentation (settings the script reads)
+
+| Source | Used for |
+|---|---|
+| [HTTP/2 on IIS](https://learn.microsoft.com/iis/get-started/whats-new-in-iis-10/http2-on-iis) | "HTTP/2 support is present in Windows 10 and Windows Server 2016"; "IIS currently supports HTTP/2 only over TLS" |
+| [IIS binding reference](https://learn.microsoft.com/iis/configuration/system.applicationhost/sites/site/bindings/binding) | `sslFlags` values: 1 SNI, 2 central certificate store, 4 DisableHTTP2, 8 DisableOCSPStp, 16 DisableQUIC, 32 DisableTLS13, 64 DisableLegacyTLS |
+| [Enabling HTTP/3 on Windows Server 2022](https://techcommunity.microsoft.com/blog/networkingblog/enabling-http3-support-on-windows-server-2022/2676880) | `EnableHttp3` (opt-in on Server 2022), `EnableAltSvc`, restart needed |
+| [KB 4032720](https://learn.microsoft.com/troubleshoot/windows-server/windows-security/deploy-custom-cipher-suite-ordering) | `EnableHttp2Tls` 0 disables HTTP/2, 1 enables it; restart |
+
+The request-filtering hidden segments are read from the server's own `applicationHost.config`, and the crash
+dump locations from its own `CrashControl` key, not from a list in the script.
+
+## Community repositories (corroboration only)
+
+Read at README or rule level, or through defensive summaries of the code; nothing was cloned or run.
+
+- [caveeroo/IIS2BLEED](https://github.com/caveeroo/IIS2BLEED): leak and key verification, no RCE; `WEB~1.CON` default; HTTP/2 only.
+- [shamo0 scanner](https://github.com/shamo0/CVE-2026-145705-iis2bleed-Scanner): HTTP/2 only; sweeps the overshoot across a fixed list; default files `iisstart.png`, `logo.png`, `favicon.ico`, `robots.txt` (the burst check).
+- [BLuef0x27 detection kit](https://github.com/BLuef0x27/IIS2Bleed-Nemesiis-detection-kit): `~1.CON` Sigma, 206/998 rule, a 30-second KQL and a 10-minute Splunk correlation; "Do not use the HTTP status to judge success".
+- [ionsec/iis2bleed-detector](https://github.com/ionsec/iis2bleed-detector): Sigma staging rule (GET, `~` in the stem, 404 or 405, excluding 404.5), a 5-minute staging-to-ranges correlation, a bugcheck rule on event 1001, and Suricata rules (two open-ended ranges; multipart 206).
+- [benyoungnz/nemesiis-iis2bleed-detection](https://github.com/benyoungnz/nemesiis-iis2bleed-detection): YARA for `~[0-9]{1,2}.con(fig)?` in IIS logs, an explicit `machineKey` in `web.config`, and a `MEMORY.DMP` header with bugcheck 0x3B (the dump-header check reads the same field). Its IP list belongs to NemesIIS.
+- [initconf/iis2bleed](https://github.com/initconf/iis2bleed): Zeek package; short-name requests and the `HTTP_non_positive_content_range` weird on 206 replies.
+- [soufianetahiri lab notes](https://github.com/soufianetahiri/iis2bleed-nemesiis-iocs) (HoneyLabs' lab, a disposable unpatched Server 2022): the trigger Range regex; "malformed range replies were logged as 200, not 206"; "response body larger than the requested file"; `Content-Range: bytes 0-18446744073709551614/`; event 1316 "expected, not tested".
+
+## Where sources disagree
+
+| Topic | What differs | What the script does |
+|---|---|---|
+| Severity | Microsoft 7.5, information disclosure only. The researchers 9.8 for the full chain on IIS with an explicit key. | Reports the patch level as exposure, and the leakable keys separately |
+| Server 2016, Windows 11 23H2 | No MSRC row. Truesec: cannot be cleared. Equixly: every HTTP.sys build examined was vulnerable. Indusface lists 23H2 as affected. | Medium exposure: no fix listed, turn off HTTP/2 and HTTP/3 |
+| Public PoC | Kudelski, Orca, CSA (2026-12-09): none; the researchers' exploit is private. Truesec, PenTestIT, HoneyLabs: third-party PoCs from 2026-12-08 leak `web.config` and keys. HoneyLabs says two 2026-12-11 exploits reach code execution (not verified). | Treats the leak as public |
+| Exploitation in the wild | Microsoft, Talos, HoneyLabs, Blumira: not seen (Blumira's title says otherwise; the activity was NemesIIS). Previdian: probing on honeypots from 2026-12-10, no successful leak shown; its CVE page labels the CVE exploited. | No compromise claims from exposure; log patterns are exploitation attempts |
+| Memory read | Orca: "adjacent kernel memory". Equixly, iis2bleed.com: the user-mode file cache in w3wp.exe. Microsoft: "heap memory from a privileged process". | Follows the researchers |
+| Correlation window | Elastic ±30 s, BLuef0x27 30 s (KQL) or 10 minutes (Splunk), ionsec and PenTestIT 5 minutes, HoneyLabs about 10 minutes | 10 minutes, reply after the staging request; Confidence High within 30 s or with a marker |
+| How the over-read reply is logged | Elastic and the BLuef0x27 kit: 206 with Win32 998. The researchers mention only Win32 0 on the 404. One community lab logged malformed range replies as 200. No source documents `sc-bytes`, `time-taken` or HTTPERR for it. | Correlates on 206 only; 998 raises confidence; a lone 998 reply (206 or 200) is Medium; `sc-bytes` above the file size is inferred from "as long as the whole file" |
+| Meaning of 1316 "Viewstate was invalid" | Mandiant: the key matched and the payload was deserialized. Elastic: also logged for ViewState under an old key. | Medium; High only when the logged payload shows code-execution markers |
+| Per-binding disable | Kudelski: `sslFlags` 4 / 16 cover only changed bindings. Stingrai: `netsh http` `disablehttp2` / `disablequic`. All others: only the registry change stops both the over-read and the crash. | Bindings are context; only the three registry values at DWORD 0 count as the workaround |
+| HTTP/3 default | Kudelski: off on Server 2022 unless `EnableHttp3` = 1. Stingrai: "may be on by default on later versions". | A missing value is not treated as off |
+| Hunting window | Kudelski: from 2026-12-08, optionally 2026-11-21. Stingrai: keep logs from 2026-11-01. | Default `-Since` 2026-11-21 |
+
+## Not used, or not read
+
+- **Feature-flag override (PenTestIT):** the fix runs only when the feature flag `Feature_348054843` is on.
+  The author could not confirm the default, could not tell which ID an override would use (the symbol says
+  348054843, the descriptor 65368475), and found no registry value that turns it off. No Microsoft page gives
+  the override registry path. Not checked; listed under Limitations in the README.
+- **User agents of public tools** (`iis2bleed-poc/1.0`, `iis2bleed-audit/2.0`, `python-httpx`): PenTestIT names
+  them from a summary of the code, and they could not be confirmed at the repositories. Trust rule 3: not used.
+- **HTTPERR logs:** no source documents an `s-reason` value for IIS2Bleed. One community triage script raises
+  Medium on more than 50 malformed-request reasons, which its own comment presents as an assumption. Not parsed.
+- **A 401 as a staging request:** iis2bleed.com says IIS caches protected files before it rejects an anonymous
+  request, but an authentication challenge is ordinary traffic, so 401 responses are not correlated.
+- **Key names in a `w3wp.exe` child's command line** (Elastic's NemesIIS hunt): one vendor, and such children
+  are already reported. Not used to raise the severity.
+- **Security 4663 on `web.config`** (Microsoft Threat Intelligence, 2025-02-06): needs an audit rule set up
+  before the attack. Not checked.
+- **Application 1309, ETW `Microsoft-Windows-HttpService`:** no source ties them to IIS2Bleed.
+- **Honeypot source addresses:** Previdian and HoneyLabs published none; Armis was only seen in a search summary.
+- **NemesIIS indicators shown next to IIS2Bleed** (Blumira, benyoung.blog, the benyoungnz IP list): they
+  belong to CVE-2026-142748.
+- **Could not be read on 2026-12-11:** BleepingComputer and The Hacker News (HTTP 403), Cloudflare Radar (403),
+  GreyNoise (403), SOCRadar (403), the Indusface WAF documentation (406), ACSC advisory 2020-006 (403), SANS ISC
+  (bot check), security.com (connection reset), lovguiden.dk (429), the MSRC HTML page (JavaScript only; the API
+  was read), the Hann1bl3L3ct3r and Ibonok repositories (refused, or not found at the guessed address), CIRCL
+  TR-106 and MyCERT (not found or not fetched). The BleepingComputer article's claims (credits, request
+  counts, what leaks, other HTTP.sys applications, tested builds) were checked against iis2bleed.com instead.
+
+## Limits you should know about
+
+- No exploit was run. The log patterns come from the sources above and were not reproduced on a lab server.
+- How IIS logs the over-read reply (206, Win32 998) comes from Elastic and one lab that disagrees; the
+  `sc-bytes` check is an inference from the researchers' description.
+- A clean report is not proof that no key leaked. See the Limitations section of the [README](../README.md).
+
+## Report a wrong or missing detection
+
+Open an issue with the *New indicator* template and link the source and its date. Corrections to this page
+are welcome.
