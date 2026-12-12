@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+- docs/SOURCES.md: "Last verified" moved to 2026-12-12 (version 1.3.0, CISA KEV feed rechecked), FortiGuard and
+  CISA added to the sources that have not seen exploitation. README: the source date range, the test summary in the
+  repository layout, and Microsoft KB 954864 in the source list. No change to the script.
+
 ## [1.3.0] - 2026-12-12
 
 ### Added
