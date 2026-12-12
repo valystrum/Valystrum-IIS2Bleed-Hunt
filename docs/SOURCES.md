@@ -4,19 +4,23 @@ This page lists every source behind the checks in this repository, how each one 
 trusting it. Nothing here was taken from memory or from a single summary: each page, API response or file
 was fetched and compared with the script.
 
-**Last verified: 2026-12-11** (version 1.0.1; MSRC revision 1 of CVE-2026-145705 and revision 2 of
-CVE-2026-105519, the CISA KEV feed released 2026-12-11 20:18 UTC). Version 1.1.0 (2026-12-12) added no vendor
+**Last verified: 2026-12-12** (version 1.3.0; MSRC revision 1 of CVE-2026-145705, "Exploited: No"; the CISA KEV
+feed 2026.12.11, released 2026-12-11 20:18 UTC, still without it; CISA's SSVC assessment of 2026-12-10).
+
+Earlier checks: version 1.0.1 on 2026-12-11 (MSRC revision 1 of CVE-2026-145705 and revision 2 of
+CVE-2026-105519, the same KEV feed). Version 1.1.0 (2026-12-12) added no vendor
 sources; its two new references, Microsoft's IIS custom log fields page and RFC 9110, were fetched on
 2026-12-12. Rechecked on 2026-12-12 for version 1.1.2: MSRC still revision 1 ("Exploited: No"), the CISA KEV
 feed 2026.12.11 still without CVE-2026-145705, and no vendor IPs, domains, hashes or user agents. Rechecked again
 on the afternoon of 2026-12-12 for version 1.2.0: the MSRC API still shows revision 1 ("Exploited: No") and the same
 22 affected-product rows and fixed builds; the KEV feed is unchanged (2026.12.11, released 20:18 UTC, 1826
 entries); none of the vendor pages below shows a revision after 2026-12-11, except Previdian's sensor chart.
-Rechecked on the evening of 2026-12-12 for version 1.3.0: the MSRC CVRF `2026-Dec` still has CVE-2026-145705 at
-revision 1.0 ("Exploited: No"), CISA's own SSVC assessment says Exploitation "none", and the new sources below
-(FortiGuard, Tenable, Qualys, Microsoft's file-cache documentation, another public PoC README) add no indicators.
-The situation changes quickly. Check the
-pages below for newer guidance, and see [CONTRIBUTING.md](../CONTRIBUTING.md) to add it.
+Version 1.3.0, on the evening of 2026-12-12: the MSRC CVRF `2026-Dec` still has CVE-2026-145705 at revision 1.0
+("Exploited: No"), the KEV feed is unchanged, CISA's own SSVC assessment says Exploitation "none", and the new
+sources below (FortiGuard, Tenable, Qualys, Microsoft's file-cache documentation, another public PoC README) add
+no indicators.
+
+The situation changes quickly. Check the pages below for newer guidance, and see [CONTRIBUTING.md](../CONTRIBUTING.md) to add it.
 
 ## Trust rules
 
@@ -93,7 +97,7 @@ set what event 1316 means and which markers a logged payload shows.
 | [zeroed.tech: View State, the unpatchable IIS forever day](https://zeroed.tech/blog/viewstate-the-unpatchable-iis-forever-day-being-actively-exploited/) (single-author blog) | Base64-decode `PersistedState` to see the payload ("a call to CMD visible in the middle"); the `TextFormattingRunProperties` gadget. Corroboration only |
 | Microsoft Learn: [WebEventCodes.AuditInvalidViewStateFailure](https://learn.microsoft.com/dotnet/api/system.web.management.webeventcodes.auditinvalidviewstatefailure), [WebViewStateFailureAuditEvent](https://learn.microsoft.com/dotnet/api/system.web.management.webviewstatefailureauditevent), [a sample 1316 event](https://learn.microsoft.com/archive/blogs/tess/a-case-of-invalid-viewstate) | 4009 = AuditInvalidViewStateFailure ("an attempt to tamper with view state or its reuse from another machine with a different key"); the event fields (Request path, User host address, Client IP, Port, User-Agent, PersistedState, Referer, Path) and detail code 50203 for a failed integrity check |
 
-## Microsoft documentation (settings the script reads)
+## Microsoft documentation (settings the script reads, and how IIS behaves)
 
 | Source | Used for |
 |---|---|
@@ -129,7 +133,7 @@ Read at README or rule level, or through defensive summaries of the code; nothin
 | Severity | Microsoft 7.5, information disclosure only. The researchers 9.8 for the full chain on IIS with an explicit key. | Reports the patch level as exposure, and the leakable keys separately |
 | Server 2016, Windows 11 23H2 | No MSRC row. Truesec: cannot be cleared. Equixly: every HTTP.sys build examined was vulnerable. Indusface lists 23H2 as affected. | Medium exposure: no fix listed, turn off HTTP/2 and HTTP/3 |
 | Public PoC | Kudelski, Orca, CSA (2026-12-09): none; the researchers' exploit is private. Truesec, PenTestIT, HoneyLabs: third-party PoCs from 2026-12-08 leak `web.config` and keys. HoneyLabs says two 2026-12-11 exploits reach code execution (not verified). | Treats the leak as public |
-| Exploitation in the wild | Microsoft, Talos, HoneyLabs, Blumira, Binary Defense, CERT-EU: not seen (Blumira's title says otherwise; the activity was NemesIIS, and HoneyLabs misreads it as IIS2Bleed). Previdian: 74 probes from 8 addresses on 2026-12-10 and 11, none on 2026-12-12, no successful leak shown; its CVE page labels the CVE exploited and cites a Unit 42 "KEV confirmation" that CISA's catalog does not reflect. SOCRadar (unread, 403): an IR team saw code execution it links to the chain. | No compromise claims from exposure; log patterns are exploitation attempts |
+| Exploitation in the wild | Microsoft, Talos, HoneyLabs, Blumira, Binary Defense, CERT-EU, FortiGuard, CISA (SSVC "none"): not seen (Blumira's title says otherwise; the activity was NemesIIS, and HoneyLabs misreads it as IIS2Bleed). Previdian: 74 probes from 8 addresses on 2026-12-10 and 11, none on 2026-12-12, no successful leak shown; its CVE page labels the CVE exploited and cites a Unit 42 "KEV confirmation" that CISA's catalog does not reflect. SOCRadar (unread, 403): an IR team saw code execution it links to the chain. | No compromise claims from exposure; log patterns are exploitation attempts |
 | CVSS 9.8 | Press quotes the researchers at 9.8 for the chain; iis2bleed.com itself shows Microsoft's 7.5. | Unchanged: patch level as exposure, keys separately |
 | Bugcheck 0x12E | iis2bleed.com: a fragment-cache application crashed with 0x12E. Phoenix Security: that path was not demonstrated. | Both codes stay Medium / Low |
 | December 10 out-of-band update | CERT-EU and others tie it to CVE-2026-105519 only; iTnews, Precursor and Zest call it cumulative, carrying the December fixes. It also has a KB for Server 2016 (KB5143581), for which MSRC lists no IIS2Bleed row. | Builds at or above the IIS2Bleed fix pass; Server 2016 stays "no fix listed" |

@@ -7,7 +7,7 @@ out-of-bounds read over HTTP/2 and HTTP/3 that can leak an IIS `web.config`, inc
 The script checks a Windows IIS server for whether it is exposed, which secrets the published routes can
 leak, and the traces an attack leaves: a staging request followed by a 206 in the IIS logs, HTTP.sys crash
 bugchecks, ViewState payloads and processes started by `w3wp.exe`. It uses Microsoft's fixed builds and the
-detection guidance of the researchers, Kudelski, Elastic and others (December 8–11, 2026; the full list is
+detection guidance of the researchers, Kudelski, Elastic and others (December 8–12, 2026; the full list is
 in [docs/SOURCES.md](docs/SOURCES.md)). It changes nothing on the server. Its only output is a CSV report.
 
 [![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
@@ -224,7 +224,8 @@ An indicator outranks exposure, and exposure outranks a coverage gap. Without `-
 src/Valystrum-IIS2Bleed-Hunt.ps1   the hunt script
 tests/Hunt.Tests.ps1               Pester tests (build map, patterns, config parsing, IIS log hunt and correlation
                                    windows, Range parser, proxy identity, key conclusions, chain, telemetry coverage,
-                                   ViewState, redaction, CSV safety, rule IDs)
+                                   ViewState, file-cache limit, a public PoC's request sequence, redaction, CSV
+                                   safety, rule IDs)
 docs/IOCS.md                       detection patterns, rule IDs, fixed builds and workaround, with sources
 docs/SOURCES.md                    every source, how it was checked, where sources disagree
 .github/workflows/ci.yml           PSScriptAnalyzer + Pester on Windows
@@ -255,6 +256,7 @@ Report vulnerabilities in this tool privately, as described in [SECURITY.md](SEC
 - Kudelski Security: [IIS2Bleed](https://kudelskisecurity.com/research/iis2bleed)
 - Elastic Security Labs: [Detecting NemesIIS and iis2bleed](https://www.elastic.co/security-labs/threat-command/nemesiis-iis2bleed-detection) and its [detection rule](https://github.com/elastic/detection-rules/blob/main/rules/windows/initial_access_iis_http_sys_iis2bleed_memory_disclosure.toml)
 - Truesec: [IIS2Bleed (CVE-2026-145705)](https://www.truesec.com/hub/blog/iis2bleed-cve-2026-145705)
+- Microsoft: [IIS registry keys (KB 954864)](https://learn.microsoft.com/troubleshoot/iis/use-registry-keys) (the IIS file cache size limit)
 - Mandiant: [Exploitation of KnowledgeDeliver via ViewState deserialization](https://cloud.google.com/blog/topics/threat-intelligence/knowledgedeliver-viewstate-deserialization-vulnerability) (how to read event 1316)
 - Every other source, and where they disagree: [docs/SOURCES.md](docs/SOURCES.md)
 
