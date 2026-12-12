@@ -6,6 +6,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-12
+
+### Added
+- I2B-PATCH-003: a value or subkey named after the fix's feature flag (`348054843`, or `65368475` from the
+  descriptor; PenTestIT patch diff) under `FeatureManagement\Overrides`. Medium exposure with Low confidence
+  when the fix is installed, Info otherwise. Nothing is reported when none exists: the default and the override
+  key are unconfirmed.
+- I2B-LOG-007: a logged `Range` with two open-ended ranges, the first starting before the second. Lupovis'
+  audit check sends `bytes=<favicon size>-,4096-`, which has that order when the favicon is under 4 KB, and the
+  trigger rule (I2B-LOG-005, first range after the second) missed it. Medium / Low: a probe.
+- I2B-EXP-004: whether the server's own IIS logs show HTTP/2 or HTTP/3 requests (`cs-version`, newest 30 files).
+  A front-end that terminates HTTP/2 does not shield a server that clients reach directly over it.
+- A staging-then-reply pair notes when the client asked for the protected name two or more times before the
+  reply (IIS caches a file on its second request); Low confidence then becomes Moderate. Severity is unchanged.
+- I2B-CRASH-003: Kernel-Power 41 with bugcheck 0x3B or 0x12E. It is written at the next boot and keeps the code
+  when WER wrote no event 1001.
+
+### Changed
+- Every row about an explicit `machineKey` now says what a leaked key gives (forged ViewState and forms-authentication
+  tickets for every application and farm node that uses it, until rotated; the fix does not change that) and that
+  rotation signs users out, so it needs a planned window after the leak is closed.
+- An explicit `machineKey` in `applicationHost.config` is reported like one in the framework config (I2B-KEY-003),
+  added to the keys to rotate and compared with the others (I2B-KEY-004).
+- I2B-EXP-001 says a load balancer that terminates HTTP/2 in front of the server is not counted as a mitigation.
+- Event 1001 bugchecks are read from the event data (`param1`), so localized servers are covered; the message
+  text is only the fallback.
+- More `w3wp.exe` children are rated High: LOLBAS proxies (`msbuild`, `installutil`, `regsvr32`, `regasm`,
+  `regsvcs`, `cmstp`), credential and shadow-copy tools (`vssadmin`, `ntdsutil`, `esentutl`, `diskshadow`,
+  `cmdkey`), log and boot tampering (`wevtutil`, `bcdedit`, `takeown`) and more discovery tools. `csc.exe` and
+  `cvtres.exe` stay Medium: ASP.NET starts them to compile pages.
+- Docs: sources rechecked on 2026-12-12 (afternoon): MSRC still revision 1, KEV 2026.12.11 without the CVE,
+  no vendor IIS2Bleed indicators; Previdian's probe counts, Akamai Rapid Rule 3000994, Threadlinqs
+  TL-2026-7817 and the community kits checked since 1.1.2.
+
 ## [1.1.2] - 2026-12-12
 
 ### Added

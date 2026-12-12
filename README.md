@@ -26,7 +26,7 @@ Open source under the MIT License. Contributions are welcome: see [CONTRIBUTING.
 | Affected | HTTP.sys on Windows Server 2019, 2022, 2025, Windows 10 1809 / 21H2 / 22H2, Windows 11 24H2 to 26H2 and 26H1, when HTTP/2 or HTTP/3 is on (HTTP/2 is on by default for HTTPS on IIS 10). |
 | No fix listed | Windows Server 2016, Windows 11 23H2 and older releases: Microsoft lists no row, and Truesec says they cannot be cleared. |
 | Fixed | December 8, 2026 Windows cumulative update (also in the December 10 out-of-band IIS update) |
-| Exploited | Microsoft: No (as of revision 1). Not in CISA KEV on 2026-12-11. Third-party proofs of concept that leak `web.config` and keys are public; honeypots report probing. No indicators are published. |
+| Exploited | Microsoft: No (still revision 1 on 2026-12-12). Not in CISA KEV (catalog 2026.12.11). Third-party proofs of concept that leak `web.config` and keys are public; honeypots report probing (Previdian: 74 attempts from 8 addresses on 2026-12-10 and 11, none on 2026-12-12), but no vendor has confirmed a successful leak. No indicators are published. |
 
 **How it works.** A request over HTTP/2 or HTTP/3 with two byte ranges, the first starting at the end of the
 file, makes HTTP.sys build a multipart 206 reply with one part too many. That part reads past a cached static
@@ -52,11 +52,11 @@ rotate explicit machine keys and connection-string passwords on any server that 
 
 | Step | Area | Examples |
 |---|---|---|
-| 1 | Patch status | Windows revision (UBR) against Microsoft's fixed revision for the build, builds with no fix listed, pending restart |
+| 1 | Patch status | Windows revision (UBR) against Microsoft's fixed revision for the build, builds with no fix listed, pending restart, a feature-management override that names the fix's feature flag (I2B-PATCH-003) |
 | 2 | Attack surface | `EnableHttp2Tls`, `EnableHttp2Cleartext`, `EnableHttp3`, `EnableAltSvc` in HTTP.sys; HTTPS bindings and their `DisableHTTP2` / `DisableQUIC` flags |
 | 3 | What can leak | Every `web.config`, split `.config` file and backup (`.bak`, `.old`, `.orig`) under the IIS sites: explicit `machineKey` (also through `configSource`), connection strings or `appSettings` values with a password, and whether a route reaches it: the 8.3 short name of `web.config` (closed by `runAllManagedModulesForAllRequests` or a `~` deny rule), the real name of the others, the 256 KB cache limit. Each file gets one conclusion: `PotentiallyLeakable`, `RouteNotEstablished` or `NoPublishedRouteDetected`. Also: `appSettings` values named like a secret, keys inherited from the .NET framework config, the same key in several files, mixed HTTPS bindings |
-| 4 | IIS logs | A staging request (protected short name answered 404, or a split config / backup answered 404.7 / 404.3) followed by a 206 to the same client **on the same site**: within 30 s (I2B-LOG-001) or within 10 minutes (I2B-LOG-002), with any POST to an `.aspx` page after it; short-name probes (I2B-LOG-003); suspicious range responses with each condition listed: Win32 status 998, more bytes than the file and its ranges can hold, bursts of 206 for one small static file (I2B-LOG-004); a logged `Range` header with the trigger shape and the offsets swept (I2B-LOG-005); a reply logged at most 2 s before its staging request, as IIS logs requests when they complete (I2B-LOG-006) |
-| 5 | Crashes | System event 1001 and kernel dumps with bugcheck 0x3B or 0x12E (the HTTP.sys crash path) |
+| 4 | IIS logs | A staging request (protected short name answered 404, or a split config / backup answered 404.7 / 404.3) followed by a 206 to the same client **on the same site**: within 30 s (I2B-LOG-001) or within 10 minutes (I2B-LOG-002), with any POST to an `.aspx` page after it; short-name probes (I2B-LOG-003); suspicious range responses with each condition listed: Win32 status 998, more bytes than the file and its ranges can hold, bursts of 206 for one small static file (I2B-LOG-004); a logged `Range` header with the trigger shape and the offsets swept (I2B-LOG-005); a reply logged at most 2 s before its staging request, as IIS logs requests when they complete (I2B-LOG-006); the audit-check `Range` shape with the first range before the second (I2B-LOG-007). Whether clients reach the server over HTTP/2 or HTTP/3 at all (I2B-EXP-004) |
+| 5 | Crashes | System events 1001 and Kernel-Power 41, and kernel dumps, with bugcheck 0x3B or 0x12E (the HTTP.sys crash path). The code is read from the event data, so localized servers are covered |
 | 6 | Use of a leaked key | ViewState events (1316): payloads that decode to a gadget type or an embedded assembly (High), command words and the failure reason (Medium); processes started by `w3wp.exe` (4688, Sysmon, running); new or changed pages, and other changed code or config files per folder |
 | 7 | Chain and coverage | Ties step 4 to step 6 by time: leak, then a ViewState event, a `w3wp.exe` child or a new page (I2B-CHAIN-001); post-exploitation traces without request evidence are not attributed to IIS2Bleed (I2B-CHAIN-002). Lists which telemetry was available (I2B-COV-001 to 014) |
 
@@ -198,13 +198,13 @@ An indicator outranks exposure, and exposure outranks a coverage gap. Without `-
   without it, overlapping ranges, compression or a module that rewrites the response can still cause it.
 - Fixed builds come from Microsoft's MSRC update guide. On Server 2025 and Windows 11 24H2 and later, the
   lower hotpatch revision is used as the threshold.
-- Patch-diff analysis (PenTestIT) says the fix is gated by a Windows feature flag, and that an override could
-  bring back the old code. Neither the feature ID nor a registry path is confirmed, so the script does not
-  check for it.
+- Patch-diff analysis (PenTestIT) says the fix is gated by a Windows feature flag (`Feature_348054843`, the
+  descriptor holds 65368475), and that an override could bring back the old code. No source confirms the
+  default or the override key. The script reports an override under `FeatureManagement\Overrides` that names
+  either ID (I2B-PATCH-003); finding none does not prove the fix is active.
 - A global `runAllManagedModulesForAllRequests` or `~` deny rule in `applicationHost.config` is taken to
   cover every site; `<location>` scoping is not parsed.
-- The bugcheck check reads the English event text, and 0x3B and 0x12E also have unrelated causes. A
-  successful leak with large parts does not crash.
+- 0x3B and 0x12E also have unrelated causes, and a successful leak with large parts does not crash.
 - No vendor has published IPs, user agents or hashes for IIS2Bleed, so the script has none. The default user
   agents of public tools are named only in a summary of their code, so they are not checked either.
 
