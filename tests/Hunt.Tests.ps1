@@ -33,7 +33,8 @@ Describe 'Script file' {
         $Source | Should -Not -Match 'assume these secrets were stolen'
     }
     It 'stays read-only: no cmdlets or calls that change the system' {
-        $Source | Should -Not -Match '\b(Set-ItemProperty|New-ItemProperty|Remove-Item|Remove-ItemProperty|Set-Content|Add-Content|Stop-Service|Restart-Service|Stop-Process|Invoke-WebRequest|Invoke-RestMethod|Copy-Item|Move-Item|Rename-Item|Out-File|Start-Process|Clear-EventLog|wevtutil|appcmd)\b'
+        # $ShellChild names tools to look for (wevtutil among them); it runs none of them
+        ($Source -replace '(?m)^\$ShellChild = .*$', '') | Should -Not -Match '\b(Set-ItemProperty|New-ItemProperty|Remove-Item|Remove-ItemProperty|Set-Content|Add-Content|Stop-Service|Restart-Service|Stop-Process|Invoke-WebRequest|Invoke-RestMethod|Copy-Item|Move-Item|Rename-Item|Out-File|Start-Process|Clear-EventLog|wevtutil|appcmd)\b'
         $Source | Should -Not -Match '\[IO\.File\]::(Write|Append|Delete|Move|Copy|Create|Replace)'
         $Source | Should -Not -Match '\breg(\.exe)?\s+(add|delete|import|copy)\b'
     }
@@ -202,6 +203,28 @@ Describe 'Patterns' {
         @{ Name = '0x3B0 is not 0x3B'; Msg = 'The bugcheck was: 0x000003b0 (0x0).'; Hit = $false }
     ) {
         ($Msg -match $BugcheckRx) | Should -Be $Hit
+    }
+    It 'rates <Path> as a shell or tool child of w3wp.exe: <Hit>' -ForEach @(
+        @{ Path = 'C:\Windows\System32\cmd.exe'; Hit = $true }, @{ Path = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe'; Hit = $true }
+        @{ Path = 'C:\Windows\System32\vssadmin.exe'; Hit = $true }, @{ Path = 'C:\Windows\System32\regsvr32.exe'; Hit = $true }
+        @{ Path = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'; Hit = $false }     # ASP.NET compiles pages with it
+        @{ Path = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\cvtres.exe'; Hit = $false }
+        @{ Path = 'C:\Tools\notcmd.exe'; Hit = $false }, @{ Path = 'C:\Windows\System32\netshell.exe'; Hit = $false }
+    ) {
+        ($Path -match $ShellChild) | Should -Be $Hit
+    }
+    It 'reads the bugcheck code from event data in any language: <Text>' -ForEach @(
+        @{ Text = '0x0000003b (0x00000000c0000005, 0xfffff80412345678, 0x0, 0x0)'; Code = 0x3B }   # WER 1001 param1
+        @{ Text = '0x000000000000012e (0x1, 0x2, 0x3, 0x4)'; Code = 0x12E }
+        @{ Text = '59'; Code = 0x3B }                                                              # Kernel-Power 41 BugcheckCode, decimal
+        @{ Text = '302'; Code = 0x12E }
+        @{ Text = '0'; Code = 0 }
+        @{ Text = '0x0000000000000000'; Code = 0 }
+        @{ Text = ''; Code = $null }
+        @{ Text = 'Der Computer wurde neu gestartet'; Code = $null }
+        @{ Text = '0x1234567890abcdef (0x0)'; Code = $null }                                      # wider than 32 bits: not a code
+    ) {
+        ConvertTo-BugcheckCode $Text | Should -Be $Code
     }
     It 'reads the bugcheck code from a 64-bit dump header' {
         $h = New-Object byte[] 64
@@ -428,6 +451,32 @@ Describe 'IIS log hunt' {
         $r[0].Confidence | Should -Be 'Low'
         $r[0].RuleId | Should -Be 'I2B-LOG-002'
         $r[0].Detail | Should -Match 'a 206 alone is not confirmation'
+    }
+    It 'raises confidence to Moderate, never severity, when the protected name was asked for twice before the reply (IIS caches on the second request)' {
+        $r = @(Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.9 x - 404 0 0 1'
+            '2026-12-09 10:00:01 10.0.0.5 GET /web~1.con - 443 - 203.0.113.9 x - 404 0 0 1'
+            '2026-12-09 10:04:00 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1') | Where-Object Check -eq $Pattern)
+        $r[0].Severity | Should -Be 'Medium'
+        $r[0].Confidence | Should -Be 'Moderate'
+        $r[0].Detail | Should -Match '2 times before the reply'
+    }
+    It 'does not count a request for the same name after the reply as priming' {
+        $r = @(Find-In @($h
+            '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.9 x - 404 0 0 1'
+            '2026-12-09 10:04:00 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1'
+            '2026-12-09 10:05:00 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.9 x - 404 0 0 1') | Where-Object Check -eq $Pattern)
+        $r[0].Confidence | Should -Be 'Low'
+        $r[0].Detail | Should -Not -Match 'times before the reply'
+    }
+    It 'sees HTTP/2 and HTTP/3 in cs-version, not HTTP/1.1 or a path: <Line>' -ForEach @(
+        @{ Line = '2026-12-09 10:00:00 GET /a.png 443 HTTP/2 203.0.113.9 200 0 0'; Hit = $true }
+        @{ Line = '2026-12-09 10:00:00 GET /a.png 443 HTTP/3 203.0.113.9 200 0 0'; Hit = $true }
+        @{ Line = '2026-12-09 10:00:00 GET /a.png 443 HTTP/2.0 203.0.113.9 200 0 0'; Hit = $true }
+        @{ Line = '2026-12-09 10:00:00 GET /a.png 443 HTTP/1.1 203.0.113.9 200 0 0'; Hit = $false }
+        @{ Line = '2026-12-09 10:00:00 GET /docs/HTTP/2/intro.html 443 HTTP/1.1 203.0.113.9 200 0 0'; Hit = $false }
+    ) {
+        ($Line -match $Http2LineRx) | Should -Be $Hit
     }
     It 'does not correlate a 206 outside the window' {
         $r = Find-In @($h
@@ -696,6 +745,29 @@ Describe 'Correlation windows, sites and evidence (I2B-LOG-001 / 002)' {
         $r[0].Detail | Should -Match 'Second offsets: 256, 512, 1024, 2048 \(4 distinct'
         $one = @(Find-In @($H, '2026-12-09 10:00:00 W3SVC1 GET /vehicle.png 203.0.113.9 HTTP/2 206 0 998 900 bytes=99710-,256-') | Where-Object RuleId -eq 'I2B-LOG-005')
         $one[0].Detail | Should -Not -Match 'Second offsets'
+    }
+    It 'reports the small-favicon audit shape bytes=<size>-,4096- as a Medium / Low probe (I2B-LOG-007), not as the trigger' {
+        $r = @(Find-In @($H, '2026-12-09 10:00:00 W3SVC1 GET /favicon.ico 203.0.113.9 HTTP/2 206 0 998 900 bytes=1150-,4096-'))
+        @($r | Where-Object RuleId -eq 'I2B-LOG-005').Count | Should -Be 0
+        $p = @($r | Where-Object RuleId -eq 'I2B-LOG-007')
+        $p.Count | Should -Be 1
+        $p[0].Severity | Should -Be 'Medium'
+        $p[0].Confidence | Should -Be 'Low'
+        $p[0].Detail | Should -Match '206/998'
+    }
+    It 'does not report the trigger order or other ranges as the probe shape' {
+        $r = @(Find-In @($H
+            '2026-12-09 10:00:00 W3SVC1 GET /vehicle.png 203.0.113.9 HTTP/2 206 0 998 900 bytes=99710-,256-'
+            '2026-12-09 10:00:00 W3SVC1 GET /video.mp4 203.0.113.7 HTTP/2 206 0 0 900 bytes=0-64,1000000000-1000000064'
+            '2026-12-09 10:00:00 W3SVC1 GET /video.mp4 203.0.113.8 HTTP/2 206 0 0 900 bytes=100-,100-'))
+        @($r | Where-Object RuleId -eq 'I2B-LOG-007').Count | Should -Be 0
+    }
+    It 'marks <Range> as an open-ended pair: <Open>' -ForEach @(
+        @{ Range = 'bytes=1150-,4096-'; Open = $true }, @{ Range = 'bytes=99710-,256-'; Open = $true }
+        @{ Range = 'bytes=100-,0-'; Open = $false }, @{ Range = 'bytes=100-,100-'; Open = $false }
+        @{ Range = 'bytes=0-64,1000000000-1000000064'; Open = $false }, @{ Range = 'bytes=1-,2-,3-'; Open = $false }
+    ) {
+        (Get-RangeShape $Range).OpenPair | Should -Be $Open
     }
     It 'carries client, site and time for the chain correlation' {
         $p = @(Pair '10:00:05' '998')

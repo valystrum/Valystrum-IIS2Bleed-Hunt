@@ -12,11 +12,12 @@
     their real name (404.7, 404.3). An explicit machineKey in a leaked file lets the attacker forge ViewState and run
     code as the application pool.
 
-    Step 1 checks the Windows revision against Microsoft's fixed builds and for a pending restart. Step 2 checks whether
+    Step 1 checks the Windows revision against Microsoft's fixed builds, for a pending restart and for a feature-management override
+    that names the fix's feature flag. Step 2 checks whether
     HTTP/2 or HTTP/3 is enabled in HTTP.sys. Step 3 lists which config and backup files the published routes can reach
     and what kind of secret they hold. Step 4 hunts the IIS logs for a staging request followed by a range reply from
     the same client on the same site, and for other traces of the public tools. Step 5 looks for HTTP.sys crash
-    bugchecks in the event log and crash dumps. Step 6 looks for signs that a leaked key was used: ViewState events,
+    bugchecks in the event log (1001 and Kernel-Power 41, read from the event data in any language) and crash dumps. Step 6 looks for signs that a leaked key was used: ViewState events,
     processes started by w3wp.exe and new web files, and ties them to step 4 by time. The report then lists which
     telemetry was available: a missing source is a coverage gap, never a negative finding.
 
@@ -49,7 +50,7 @@
 
 .NOTES
     Product:   Valystrum IIS2Bleed Hunt
-    Version:   1.1.2
+    Version:   1.2.0
     Copyright: (c) 2026 Valystrum and contributors
     License:   MIT (see LICENSE)
     Project:   valystrum-iis2bleed-hunt - contributions welcome, see CONTRIBUTING.md
@@ -203,9 +204,12 @@ function Get-RangeShape([string]$Range) {
         $parts.Add([pscustomobject]@{ Start = $start; End = $end })   # Start $null = a suffix range (-500); End $null = open-ended (500-)
     }
     if (-not $parts.Count) { return $null }
-    $trigger = $parts.Count -eq 2 -and $null -ne $parts[0].Start -and $null -ne $parts[1].Start -and $null -eq $parts[0].End -and $null -eq $parts[1].End -and
-        $parts[0].Start -gt $parts[1].Start -and $parts[1].Start -gt 0
-    [pscustomobject]@{ Ranges = $parts.ToArray(); Count = $parts.Count; Trigger = $trigger }
+    # OpenPair: two open-ended ranges in either order (ionsec, ET 2072942, Lupovis). Lupovis' audit check sends bytes=<favicon size>-,4096-,
+    # which has the first start below the second when the favicon is under 4 KB. Only the a > b > 0 order is the published trigger.
+    $openPair = $parts.Count -eq 2 -and $null -ne $parts[0].Start -and $null -ne $parts[1].Start -and $null -eq $parts[0].End -and $null -eq $parts[1].End -and
+        $parts[0].Start -gt 0 -and $parts[1].Start -gt 0 -and $parts[0].Start -ne $parts[1].Start
+    $trigger = $openPair -and $parts[0].Start -gt $parts[1].Start
+    [pscustomobject]@{ Ranges = $parts.ToArray(); Count = $parts.Count; Trigger = $trigger; OpenPair = $openPair }
 }
 function Test-OverreadRange([string]$Range) { $s = Get-RangeShape $Range; [bool]($s -and $s.Trigger) }
 # Body bytes a correct server sends for these ranges of a file of $Size bytes (unsatisfiable parts send nothing). Overlapping ranges
@@ -223,6 +227,14 @@ function Get-RangeBodyLength($Shape, [long]$Size) {
 # Bugchecks on the HTTP.sys crash path (iis2bleed.com): 0x3B SYSTEM_SERVICE_EXCEPTION and 0x12E INVALID_MDL_RANGE. Both also have unrelated causes.
 # Matches the first hex code of the event 1001 message ("... The bugcheck was: 0x0000003b (params)"), in 32- or 64-bit width, not a parameter.
 $BugcheckRx = '^[^(]*\b0x0*(3b|12e)\b'
+# Bugcheck code from event data, the same in every display language: WER 1001 param1 ("0x0000003b (params)") or Kernel-Power 41
+# BugcheckCode (written as a decimal number, 59 for 0x3B). $null when the text is not a code.
+function ConvertTo-BugcheckCode([string]$Text) {
+    $t = "$Text".Trim(); $n = [uint32]0
+    if ($t -match '^0x([0-9a-f]{1,16})\b') { $h = $Matches[1].TrimStart('0'); if (-not $h) { return [uint32]0 }; if ($h.Length -gt 8) { return $null }; return [Convert]::ToUInt32($h, 16) }
+    if ([uint32]::TryParse($t, [ref]$n)) { return $n }
+    $null
+}
 # Bugcheck code in the header of a 64-bit kernel dump: "PAGE" "DU64", code at offset 0x38 (the benyoungnz YARA rule reads the same field).
 function Get-DumpBugcheck([byte[]]$Header) {
     if (-not $Header -or $Header.Count -lt 0x3C) { return $null }
@@ -241,6 +253,8 @@ $VehicleExt = 'png|gif|jpe?g|ico|svg|webp|bmp|css|js|txt|html?|xml|json|woff2?|t
 # Line-level prefilter for Select-String (IIS writes cs-uri-stem before sc-status): staging requests, Win32 status 998 (ERROR_NOACCESS),
 # a logged Range value, and 206 responses for vehicle-type files.
 $LogPrefilter = '(?:~|%7e)\d+(?:[./\s]|$)|\.(?:config|bak|old|orig)\s|\s998(?:\s|$)|bytes=\d+-|\.(?:' + $VehicleExt + ')\s.*\s206(?:\s|$)'
+# A W3C line with cs-version HTTP/2 or HTTP/3: clients reach this server over the protocols the bug needs (IIS writes "HTTP/2", "HTTP/3").
+$Http2LineRx = '\sHTTP/[23](?:\.0)?(?:\s|$)'
 # A private c-ip is usually a reverse proxy or load balancer: every client then shares it.
 function Test-PrivateIp([string]$Ip) {
     $Ip -match '^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.|::1$|f[cd][0-9a-f]{2}:|fe80:)'
@@ -334,6 +348,10 @@ function Get-ViewStateInfo([string]$Message) {
         Strong      = [bool](@($markers) -match $ViewStateStrongRx)
     }
 }
+# Code run through forged ViewState starts as a child of w3wp.exe (Equixly, Kudelski, Elastic, Mandiant).
+# Shells, discovery, download, LOLBAS proxy and credential tools (hpguru123 rules corroborate the list). Not csc.exe / cvtres.exe:
+# ASP.NET starts those itself to compile pages.
+$ShellChild = '\\(cmd|powershell|powershell_ise|pwsh|bash|wsl|whoami|certutil|certreq|curl|nslookup|net|net1|ipconfig|systeminfo|tasklist|hostname|quser|qwinsta|query|klist|dsquery|netstat|arp|route|netsh|reg|schtasks|bitsadmin|mshta|rundll32|regsvr32|regasm|regsvcs|installutil|msbuild|cmstp|wmic|nltest|cscript|wscript|icacls|takeown|wevtutil|bcdedit|vssadmin|ntdsutil|esentutl|diskshadow|cmdkey)\.exe$'
 # Command lines and log text can carry credentials (sqlcmd -P x, password="x", net user name x, mysql -px, a machineKey or storage key,
 # a bearer token): the report keeps the kind, never the value.
 function Hide-Secret([string]$Text) {
@@ -559,6 +577,8 @@ function Get-ReplyEvidence($r, [scriptblock]$SizeOf) {
 # I2B-LOG-005  a logged Range value with the trigger shape: High / High, an attempt (exposure scanners send it too); Medium / Moderate
 #              when every such request was HTTP/1.x. Distinct second offsets are listed: the tools sweep them (Elastic: 256, 512, 1024,
 #              2048 on one file). (A tool user agent is not checked: no first-hand vendor list, see SOURCES.md.)
+# I2B-LOG-007  a logged Range with two open-ended ranges, the first starting BEFORE the second: not the trigger order, but the shape Lupovis'
+#              audit check sends to a favicon under 4 KB, and that ionsec and ET 2072942 match. Medium / Low: a probe, never a leak on its own.
 # I2B-LOG-006  no pair in order, but a 206 logged at most $SkewSeconds (2 s) BEFORE a caching staging request of the same client and site.
 #              IIS writes a line when the request completes and HTTP/2 runs requests side by side, so the order in the log can flip; Elastic
 #              pairs +/-30 s. One vendor, and not the attack order on its face: Medium, confidence Moderate with reply evidence, else Low.
@@ -640,7 +660,11 @@ function Find-Iis2BleedLogHit {
                 elseif ($marked) { 'High', $(if ($best.Near) { 'High' } else { 'Moderate' }) }
                 elseif ($best.Near) { 'High', 'Moderate' }
                 else { 'Medium', 'Low' }
+            # IIS caches a file on its second request (iis2bleed.com); the researchers' chain sends GET /WEB~1.CON twice, Threadlinqs pairs 2+ short-name 404s
+            $primed = @($stageBy[$k] | Where-Object { $_.UriStem -eq $best.Stage.UriStem -and $_.TimestampUtc -and $_.TimestampUtc -le $t }).Count
+            if ($primed -ge 2 -and $conf -eq 'Low' -and -not $h1 -and -not $unsure.Count) { $conf = 'Moderate' }
             $notes = @(if ($marked) { 'evidence on the reply: ' + ($best.Evidence -join '; ') } else { 'no evidence on the reply beyond its status (a 206 alone is not confirmation)' })
+            if ($primed -ge 2) { $notes += "the client asked for $(Get-ShortText $best.Stage.UriStem 80) $primed times before the reply: IIS caches a file on its second request, as in the published chain" }
             $notes += if ($h1) { "the reply was $($best.Reply.Version), which does not reach the bug (HTTP/2 or HTTP/3 only)" } elseif ($best.Reply.Version) { "protocol $($best.Reply.Version)" } else { 'protocol not logged (cs-version)' }
             if ($unsure.Count) { $notes += "client identity uncertain: $($unsure[0].TrustNote)" }
             if ($posts.Count) { $notes += "it then sent $($posts.Count) POST(s) to .aspx pages, first [$(Format-LogRecord $posts[0])]: the forged-ViewState step is one such POST, see step 6" }
@@ -704,6 +728,13 @@ function Find-Iis2BleedLogHit {
         $proto = if ($h1) { ' All were HTTP/1.x, which does not reach the bug.' } elseif (-not $f.Version) { ' Protocol not logged (cs-version).' } else { " Protocol $($f.Version)." }
         $rows.Add((New-HuntRow 'IIS log: Range header with the IIS2Bleed trigger shape' $(if ($h1) { 'Medium' } else { 'High' }) 'ExploitationAttempt' $(if ($h1) { 'Moderate' } else { 'High' }) 'I2B-LOG-005' `
             "$(Get-ClientText $f): $($g.Count) request(s) with two open-ended ranges, the first starting after the second, first [$(Format-LogRecord $f) Range=$(Get-ShortText $f.Range 80)]. Answers (status/win32): $answers.$sweep$proto This is an attempt (exposure scanners send it too); it does not show memory was returned." `
+            @{ ClientIp = $f.ClientIp; SiteKey = $f.SiteKey; TimeUtc = $f.TimestampUtc }))
+    }
+    foreach ($g in @($pass1 | Where-Object { $_.ClientIp -and $_.Range -and -not (Test-OverreadRange $_.Range) } | Where-Object { $s = Get-RangeShape $_.Range; $s -and $s.OpenPair } | Group-Object { Get-ContextKey $_ } | Select-Object -First $MaxRows)) {
+        $f = $g.Group[0]
+        $answers = (@($g.Group | ForEach-Object { "$($_.Status)$(if ($_.Win32) { '/' + $_.Win32 })" }) | Sort-Object -Unique) -join ', '
+        $rows.Add((New-HuntRow 'IIS log: Range header with two open-ended ranges (probe shape)' 'Medium' 'ExploitationAttempt' 'Low' 'I2B-LOG-007' `
+            "$(Get-ClientText $f): $($g.Count) request(s) with two open-ended ranges, the first starting before the second, first [$(Format-LogRecord $f) Range=$(Get-ShortText $f.Range 80)]. Answers (status/win32): $answers. Not the trigger order, but the shape a public audit check sends to a file smaller than its second offset (Lupovis); no browser sends it. A probe: check the answers for Win32 998 and step 5 for a crash." `
             @{ ClientIp = $f.ClientIp; SiteKey = $f.SiteKey; TimeUtc = $f.TimestampUtc }))
     }
     $rows
@@ -816,7 +847,7 @@ function Get-EvtData($Evt) {
 # powershell.exe -File passes "a,b" as one string, so entries are also split on commas.
 $TrustedNets = @(foreach ($t in @($TrustedProxy | ForEach-Object { "$_" -split '[,\s]+' } | Where-Object { $_ })) { $n = ConvertTo-IpNet $t; if (-not $n) { throw "-TrustedProxy: '$t' is not an IP address or CIDR range (a /0 range is refused)." }; $n })
 
-Write-Host "Valystrum IIS2Bleed Hunt v1.1.2 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
+Write-Host "Valystrum IIS2Bleed Hunt v1.2.0 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
 Write-Host "IIS2Bleed (CVE-2026-145705) hunt on $env:COMPUTERNAME - window $($Since.ToString('yyyy-MM-dd')) to now" -ForegroundColor Cyan
 
 # ================================================================= 1. Patch status
@@ -841,6 +872,17 @@ if ($needUbr -and $null -ne $ubr) {
 # An installed update does nothing until the restart (Kudelski: restart required except for hotpatch KBs).
 $pending = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
              'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') | Where-Object { Test-Path -LiteralPath $_ }
+# PenTestIT's patch diff: the fix runs behind feature flag Feature_348054843 (the descriptor holds 65368475), and an override could turn it
+# off. No source confirms the default or the override key, so only an override that names one of these IDs is reported; none found proves nothing.
+$FixFeatureIds = '348054843', '65368475'
+$ovr = @(foreach ($root in 'HKLM:\SYSTEM\CurrentControlSet\Control\FeatureManagement\Overrides', 'HKLM:\SYSTEM\CurrentControlSet\Policies\Microsoft\FeatureManagement\Overrides') {
+    if (-not (Test-Path -LiteralPath $root)) { continue }
+    $k = Get-Item -LiteralPath $root -ErrorAction SilentlyContinue
+    foreach ($v in @($k.Property | Where-Object { $_ -in $FixFeatureIds })) { "$root value $v = $($k.GetValue($v))" }
+    foreach ($s in @(Get-ChildItem -LiteralPath $root -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -in $FixFeatureIds })) { "$($s.Name) EnabledState = $($s.GetValue('EnabledState'))" }
+})
+if ($ovr.Count -and $patched -eq $true) { Add-Finding 'Patch' 'Medium' "A feature-management override names the ID of the IIS2Bleed fix's feature flag (PenTestIT patch diff): $($ovr -join '; '). If it disables the feature, the old HTTP.sys code runs despite the update, from the next start of HTTP.sys (the flag is read once when the driver starts). The EnabledState value is shown as found: its meaning is not documented by Microsoft. No Microsoft source documents this override: check how it got there." -EvidenceType Exposure -Confidence Low -RuleId I2B-PATCH-003 }
+elseif ($ovr.Count) { Add-Finding 'Patch' 'Info' "A feature-management override names the ID of the IIS2Bleed fix's feature flag: $($ovr -join '; '). Remove it when the update is installed." -EvidenceType Context -RuleId I2B-PATCH-003 }
 if ($pending -and $patched -eq $false) { Add-Finding 'Patch' 'Medium' 'A restart is pending. If it belongs to the December update, the old HTTP.sys is still running: restart the server.' -RuleId I2B-PATCH-002 }
 elseif ($pending -and $patched) { Add-Finding 'Patch' 'Info' 'A restart is pending. If the fix was installed after the last boot shown above, the old HTTP.sys may still be running: restart the server.' -RuleId I2B-PATCH-002 }
 
@@ -876,7 +918,7 @@ if ($patched -eq $true) {
 } elseif ($protocolsOff) {
     Add-Finding 'HTTP/2 or HTTP/3 enabled' 'Info' 'HTTP/2 and HTTP/3 are turned off in HTTP.sys (all three values are DWORD 0): the researchers'' workaround, which works only after a restart. Install the fix anyway.' -RuleId I2B-EXP-001
 } elseif ($null -ne $patched) {
-    Add-Finding 'HTTP/2 or HTTP/3 enabled' 'Medium' 'HTTP/2 or HTTP/3 is not turned off in HTTP.sys on a server without the fix, so the over-read is reachable (HTTP/2 is on by default for HTTPS on IIS 10), for IIS and every other HTTP.sys application on this host. Per-binding sslFlags cover only those bindings and no source says they stop the crash. Install the fix, or set EnableHttp2Tls, EnableHttp2Cleartext and EnableHttp3 to DWORD 0 and restart (this breaks gRPC and other HTTP/2-only clients).' -RuleId I2B-EXP-001
+    Add-Finding 'HTTP/2 or HTTP/3 enabled' 'Medium' 'HTTP/2 or HTTP/3 is not turned off in HTTP.sys on a server without the fix, so the over-read is reachable (HTTP/2 is on by default for HTTPS on IIS 10), for IIS and every other HTTP.sys application on this host. Per-binding sslFlags cover only those bindings and no source says they stop the crash. A load balancer or proxy that terminates HTTP/2 in front of this server is not counted: it protects only while nothing reaches the server directly over HTTP/2 or HTTP/3. Install the fix, or set EnableHttp2Tls, EnableHttp2Cleartext and EnableHttp3 to DWORD 0 and restart (this breaks gRPC and other HTTP/2-only clients).' -RuleId I2B-EXP-001
 }
 
 # ================================================================= 3. What the published routes can leak
@@ -891,6 +933,8 @@ foreach ($r in $webRoots) { Add-Finding 'Web root scanned' 'Info' $r -RuleId I2B
 $webFiles = @(foreach ($r in $webRoots) { Get-WebFile $r }) | Sort-Object FullName -Unique
 # shortcut: a global runAllManagedModulesForAllRequests="true" or "~" deny rule in applicationHost.config is taken to cover every site; <location> scoping is not parsed.
 $globalInfo = Get-WebConfigLeakInfo $ahcText
+# What a leaked explicit key gives, said on every key row (Equixly; Elastic: a stolen validation key still forges authentication cookies).
+$KeyUseText = ' With this machineKey anyone can forge ViewState (code execution) and forms-authentication tickets for every application that uses it, on every web farm node with a copy, until it is rotated: the HTTP.sys fix does not change that. Rotating it signs users out and invalidates old ViewState and tickets, so plan a window: close the leak first, then put the same new key on every node.'
 $fso = $null; try { $fso = New-Object -ComObject Scripting.FileSystemObject } catch {}
 $rotate = New-Object System.Collections.Generic.List[string]
 $keyFiles = @{}   # in-memory key fingerprint -> files that hold that explicit key; never written
@@ -920,7 +964,7 @@ foreach ($wc in $leakFiles) {
     $route = Get-LeakRoute $wc.Name $wc.Length $hasShort $short $closed
     $exp = Get-KeyExposure $route $patched $protocolsOff $false
     $sev = if ($exp.Conclusion -eq 'NoPublishedRouteDetected') { 'Info' } else { 'Medium' }
-    $detail = "$($wc.FullName) holds [$($secrets -join ', ')]. Conclusion: $($exp.Conclusion): $($exp.Why)." + $(if ($sev -eq 'Medium') { ' This server can leak it now: install the fix (step 1), then rotate these secrets.' } else { ' If the server was reachable over HTTP/2 or HTTP/3 without the fix, rotate them: patching does not invalidate a key that already leaked.' }) + ' A secret that can leak is not a secret that was taken; steps 4 and 6 look for use.'
+    $detail = "$($wc.FullName) holds [$($secrets -join ', ')]. Conclusion: $($exp.Conclusion): $($exp.Why)." + $(if ($sev -eq 'Medium') { ' This server can leak it now: install the fix (step 1), then rotate these secrets.' } else { ' If the server was reachable over HTTP/2 or HTTP/3 without the fix, rotate them: patching does not invalidate a key that already leaked.' }) + $(if ($info.ExplicitKey) { $KeyUseText }) + ' A secret that can leak is not a secret that was taken; steps 4 and 6 look for use.'
     if ($isWebConfig) { Add-Finding 'web.config leak route' $sev $detail -RuleId $exp.RuleId } else { Add-Finding 'Config or backup leak route' $sev $detail -RuleId $exp.RuleId }
 }
 # Keys in the .NET framework config sit outside every web root: no published route reaches them, but every site without its own key inherits them.
@@ -929,7 +973,13 @@ foreach ($fc in @(Get-ChildItem -Path "$env:windir\Microsoft.NET\Framework*\v*\C
     if (-not $fi.ExplicitKey) { continue }
     $rotate.Add($fc.FullName); Add-KeyFile $fi.KeyId $fc.FullName
     $exp = Get-KeyExposure $null $patched $protocolsOff $true
-    Add-Finding 'Inherited machineKey' 'Info' "$($fc.FullName) holds [explicit machineKey]. Conclusion: $($exp.Conclusion): $($exp.Why). A site-local machineKey overrides it." -EvidenceType Context -RuleId $exp.RuleId
+    Add-Finding 'Inherited machineKey' 'Info' "$($fc.FullName) holds [explicit machineKey]. Conclusion: $($exp.Conclusion): $($exp.Why). A site-local machineKey overrides it.$KeyUseText" -EvidenceType Context -RuleId $exp.RuleId
+}
+# An explicit key in applicationHost.config (server level or a <location> for one site) is outside every web root too, and inherited the same way.
+if ($globalInfo.ExplicitKey) {
+    $rotate.Add($ahc); Add-KeyFile $globalInfo.KeyId $ahc
+    $exp = Get-KeyExposure $null $patched $protocolsOff $true
+    Add-Finding 'Inherited machineKey' 'Info' "$ahc holds [explicit machineKey]. Conclusion: $($exp.Conclusion): $($exp.Why). It applies to the sites its <location> covers (all sites when it has none); a site-local machineKey overrides it.$KeyUseText" -EvidenceType Context -RuleId $exp.RuleId
 }
 foreach ($id in $keyFiles.Keys) {
     $same = @($keyFiles[$id] | Sort-Object -Unique)
@@ -966,16 +1016,35 @@ if ($logFiles.Count) {
     $logRows = @(Find-Iis2BleedLogHit -Files $logFiles.FullName -SinceUtc $Since.ToUniversalTime() -SeenFields $seenFields -SizeOf $sizeOf -TrustedNets $TrustedNets)
     foreach ($row in $logRows) { Add-Finding $row.Check $row.Severity $row.Detail -EvidenceType $row.EvidenceType -Confidence $row.Confidence -RuleId $row.RuleId }
     if (-not $seenFields.Count) { Add-Finding 'IIS log coverage' 'Info' 'No IIS log has a #Fields: line: they are not in W3C format, so step 4 could not read them. Switch the sites to W3C logging.' -EvidenceType CoverageGap -RuleId I2B-COV-001 }
+    # Whether clients reach this server over HTTP/2 or HTTP/3 directly, not only through a front-end that terminates it. Newest logs first, stop at the first hit.
+    # shortcut: only the newest 30 log files are searched (each search reads the whole file when nothing matches); raise it for a full answer.
+    if ($seenFields.ContainsKey('cs-version')) {
+        $h2File = $null; $h2Checked = 0
+        foreach ($lf in @($logFiles | Sort-Object LastWriteTime -Descending | Select-Object -First 30)) {
+            $h2Checked++
+            if (Select-String -LiteralPath $lf.FullName -Pattern $Http2LineRx -Quiet -ErrorAction SilentlyContinue) { $h2File = $lf; break }
+        }
+        if ($h2File) { Add-Finding 'HTTP/2 or HTTP/3 in IIS logs' 'Info' "Clients reached this server over HTTP/2 or HTTP/3 (cs-version), for example in $($h2File.FullName). A load balancer or proxy that terminates HTTP/2 does not shield it: requests arrive here over the protocols the bug needs." -EvidenceType Context -RuleId I2B-EXP-004 }
+        else { Add-Finding 'HTTP/2 or HTTP/3 in IIS logs' 'Info' "No HTTP/2 or HTTP/3 request (cs-version) in the newest $h2Checked IIS log file(s): clients seem to reach this server over HTTP/1.x only (a front-end that terminates HTTP/2?). That holds only while nothing reaches it directly; it is not a fix." -EvidenceType Context -RuleId I2B-EXP-004 }
+    }
 }
 if ($TrustedNets.Count) { Add-Finding 'Trusted proxies' 'Info' "X-Forwarded-For is read only for requests from: $(($TrustedNets | ForEach-Object { $_.Text }) -join ', ')." -EvidenceType Context -RuleId I2B-COV-010 }
 
 # ================================================================= 5. HTTP.sys crashes
 Write-Section '5. Crashes on the HTTP.sys crash path (bugcheck 0x3B / 0x12E)'
-# shortcut: matched on the message text, which is English on most servers; read the event data instead if a localized server misses it.
-foreach ($e in Get-Evt -LogName 'System' -Id 1001) {
-    if ($e.ProviderName -match 'WER-SystemErrorReporting' -and $e.Message -match $BugcheckRx) {
+# The code is read from the event data (any display language); the message text is the fallback for an event without it.
+# Kernel-Power 41 is written at the next boot and keeps the code even when WER wrote no 1001 (no dump, a dump that failed).
+foreach ($e in Get-Evt -LogName 'System' -Id 1001, 41) {
+    $d = Get-EvtData $e
+    if ($e.Id -eq 1001 -and $e.ProviderName -match 'WER-SystemErrorReporting') {
+        $code = ConvertTo-BugcheckCode $d['param1']
+        if (-not ($code -in 0x3B, 0x12E -or ($null -eq $code -and $e.Message -match $BugcheckRx))) { continue }
         $msg = ($e.Message -replace '\s+', ' '); if ($msg.Length -gt 300) { $msg = $msg.Substring(0, 300) + '...' }
         Add-Finding 'Unexpected restart: bugcheck 0x3B / 0x12E' 'Medium' "$($e.TimeCreated): $msg A failed over-read can crash the server with these codes; they also have unrelated causes. Check the dump for http.sys." -EvidenceType ExploitationAttempt -Confidence Low -RuleId I2B-CRASH-001
+    } elseif ($e.Id -eq 41 -and $e.ProviderName -match 'Kernel-Power') {
+        $code = ConvertTo-BugcheckCode $d['BugcheckCode']
+        if ($code -notin 0x3B, 0x12E) { continue }
+        Add-Finding 'Unexpected restart: bugcheck 0x3B / 0x12E' 'Medium' ("{0}: Kernel-Power 41 (the system restarted without a clean shutdown) recorded bugcheck 0x{1:X}. Possibly the same crash as an event 1001 or dump row; a failed over-read can crash the server with this code, which also has unrelated causes." -f $e.TimeCreated, $code) -EvidenceType ExploitationAttempt -Confidence Low -RuleId I2B-CRASH-003
     }
 }
 # Dumps keep the bugcheck code after the System log rolls over. Only the first 64 bytes are read.
@@ -1017,8 +1086,6 @@ foreach ($e in Get-Evt -LogName 'Application' -Id 1316) {
 }
 if ($vsRows -gt 10) { Add-Finding 'ViewState verification failed (1316)' 'Medium' "$($vsRows - 10) more ViewState event(s) not listed." -EvidenceType ExploitationAttempt -Confidence Moderate -RuleId I2B-VS-002 }
 if ($vsIntegrity) { Add-Finding 'ViewState verification failed (1316)' 'Info' "$vsIntegrity event(s) with ""failed integrity check"": ViewState signed with a different key (stale pages, web-farm key mismatch, or a guessed public key). A payload signed with the leaked key does not give this reason." -EvidenceType Context -Confidence Low -RuleId I2B-VS-003 }
-# Code run through forged ViewState starts as a child of w3wp.exe (Equixly, Kudelski, Elastic, Mandiant).
-$ShellChild = '\\(cmd|powershell|pwsh|whoami|certutil|curl|nslookup|net|net1|ipconfig|systeminfo|tasklist|hostname|netsh|reg|schtasks|bitsadmin|mshta|rundll32|wmic|nltest|cscript|wscript|icacls)\.exe$'
 # A busy Security log holds millions of 4688 events, so Windows filters on the parent (the match ignores letter case) and only those are read.
 $n4688 = 0
 try { $n4688 = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $Since } -MaxEvents 1 -ErrorAction Stop).Count } catch { $n4688 = 0 }
