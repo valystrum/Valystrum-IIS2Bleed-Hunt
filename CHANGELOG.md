@@ -6,6 +6,51 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-12
+
+### Added
+- `-TrustedProxy` (IP addresses or CIDR ranges). The client is taken from `X-Forwarded-For` only for a request
+  whose `c-ip` is a listed proxy, walking the chain from the right and skipping further trusted hops. Malformed
+  entries are rejected; a `/0` range stops the run.
+- Stable rule IDs on every finding (`RuleId` column), listed in `docs/IOCS.md`: I2B-PATCH, EXP, KEY, LOG,
+  CRASH, VS, PROC, FILE, CHAIN and COV.
+- I2B-LOG-004: one row per client and site for a suspicious HTTP.sys range response, listing each condition
+  seen (Win32 998, more bytes than the file and its ranges, a burst of 206 for one small static file).
+- A strict `Range` parser (RFC 9110 byte ranges). With `Range` logged, the expected body is computed from the
+  ranges, so overlapping ranges are no longer taken for an over-read.
+- Key conclusions per config file: `PotentiallyLeakable` (I2B-KEY-001), `RouteNotEstablished` (002),
+  `NoPublishedRouteDetected` (003). Also: the same `machineKey` in several files (004, compared in memory and
+  never written), explicit keys inherited from the .NET framework config, `appSettings` values named like a
+  secret, key or token, and mixed HTTPS bindings.
+- Step 7, chain correlation: a paired leak or a trigger-shaped `Range` followed in time by a ViewState event, a `w3wp.exe` child or a new
+  page (I2B-CHAIN-001). Post-exploitation traces without request evidence are not attributed to IIS2Bleed
+  (I2B-CHAIN-002).
+- Telemetry coverage rows (I2B-COV-001 to 014) for W3C logging, each key log field, the `Range` header, trusted
+  forwarded identity, 4688, Sysmon, the Application log and crash data. A missing source is a coverage gap,
+  never a negative finding. With a missing core source the summary says the hunt could not reliably establish
+  whether exploitation occurred.
+- Redaction of `validationKey`, `decryptionKey`, `AccountKey`, `SharedAccessKey`, `ClientSecret`, API keys and
+  bearer tokens in report text.
+
+### Changed
+- Requests are paired per client **and site** (`s-sitename`, else the `W3SVC<id>` log folder).
+- The pair is split into I2B-LOG-001 (within 30 s) and I2B-LOG-002 (within 10 minutes). Confidence is High only
+  with evidence on the reply beyond its status. Without such evidence a 30 s pair is High / Moderate (was High /
+  High), and a pair more than 30 s apart is Medium / Low (was High / Moderate).
+- `X-Forwarded-For` is no longer used automatically for a private `c-ip`. Without `-TrustedProxy`, that address
+  is an uncertain client identity: Medium / Low, or High / Moderate when the reply carries evidence (was High /
+  High). Two clients behind one proxy no longer form a high-confidence chain.
+- A reply logged as `HTTP/1.x` lowers a pair to Medium / Low, and a trigger `Range` to Medium / Moderate: the
+  over-read needs HTTP/2 or HTTP/3.
+- The separate rows "reply with Win32 status 998", "206 larger than the file" and "repeated 206 for one small
+  static file" are now conditions of I2B-LOG-004 (check name `IIS log: suspicious HTTP.sys range response`).
+- "Larger than the file" skips files written after the request and allows 256 bytes per multipart part.
+- The "IIS logging" rows are replaced by Telemetry coverage rows; the coverage gaps for exit code 3 are the same.
+- Identical findings are written once; control characters in report text become spaces, and a formula after a
+  leading tab or CR is neutralised.
+- Lines over 32 KB are skipped and at most 500 000 candidate lines are analysed, with a coverage row when the
+  limit is reached.
+
 ## [1.0.1] - 2026-12-11
 
 ### Fixed

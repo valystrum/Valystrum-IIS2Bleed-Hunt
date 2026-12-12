@@ -79,6 +79,8 @@ set what event 1316 means and which markers a logged payload shows.
 | [IIS binding reference](https://learn.microsoft.com/iis/configuration/system.applicationhost/sites/site/bindings/binding) | `sslFlags` values: 1 SNI, 2 central certificate store, 4 DisableHTTP2, 8 DisableOCSPStp, 16 DisableQUIC, 32 DisableTLS13, 64 DisableLegacyTLS |
 | [Enabling HTTP/3 on Windows Server 2022](https://techcommunity.microsoft.com/blog/networkingblog/enabling-http3-support-on-windows-server-2022/2676880) | `EnableHttp3` (opt-in on Server 2022), `EnableAltSvc`, restart needed |
 | [KB 4032720](https://learn.microsoft.com/troubleshoot/windows-server/windows-security/deploy-custom-cipher-suite-ordering) | `EnableHttp2Tls` 0 disables HTTP/2, 1 enables it; restart |
+| [IIS custom log fields](https://learn.microsoft.com/iis/configuration/system.applicationhost/sites/site/logfile/customfields/) | Logging a request header (`Range`, `X-Forwarded-For`) as a custom field: the instructions in the README and the coverage rows. The script does not change IIS |
+| [RFC 9110, section 14](https://www.rfc-editor.org/rfc/rfc9110#section-14) | The byte-range syntax the `Range` parser accepts (open-ended and suffix ranges, a list of ranges) and how a correct server answers it |
 
 The crash dump locations are read from the server's own `CrashControl` key, not from a list in the script.
 
@@ -103,8 +105,11 @@ Read at README or rule level, or through defensive summaries of the code; nothin
 | Public PoC | Kudelski, Orca, CSA (2026-12-09): none; the researchers' exploit is private. Truesec, PenTestIT, HoneyLabs: third-party PoCs from 2026-12-08 leak `web.config` and keys. HoneyLabs says two 2026-12-11 exploits reach code execution (not verified). | Treats the leak as public |
 | Exploitation in the wild | Microsoft, Talos, HoneyLabs, Blumira: not seen (Blumira's title says otherwise; the activity was NemesIIS). Previdian: probing on honeypots from 2026-12-10, no successful leak shown; its CVE page labels the CVE exploited. | No compromise claims from exposure; log patterns are exploitation attempts |
 | Memory read | Orca: "adjacent kernel memory". Equixly, iis2bleed.com: the user-mode file cache in w3wp.exe. Microsoft: "heap memory from a privileged process". | Follows the researchers |
-| Correlation window | Elastic ±30 s, BLuef0x27 30 s (KQL) or 10 minutes (Splunk), ionsec and PenTestIT 5 minutes, HoneyLabs about 10 minutes | 10 minutes, reply after the staging request; Confidence High within 30 s or with a marker |
-| How the over-read reply is logged | Elastic and the BLuef0x27 kit: 206 with Win32 998. The researchers mention only Win32 0 on the 404. One community lab logged malformed range replies as 200. No source documents `sc-bytes`, `time-taken` or HTTPERR for it. | Correlates on 206 only; 998 raises confidence; a lone 998 reply (206 or 200) is Medium; `sc-bytes` above the file size is inferred from "as long as the whole file" |
+| Correlation window | Elastic ±30 s, BLuef0x27 30 s (KQL) or 10 minutes (Splunk), ionsec and PenTestIT 5 minutes, HoneyLabs about 10 minutes | Two rules, reply after the staging request, same client and site: I2B-LOG-001 within 30 s (High), I2B-LOG-002 within 10 minutes (High only with evidence on the reply). Confidence High only within 30 s and with evidence on the reply beyond its status |
+| Client identity behind a proxy | Elastic and the community kits correlate on the logged client address. None documents how to treat `X-Forwarded-For`. | `c-ip` is kept; the header is read only from a proxy listed in `-TrustedProxy` (right to left). A shared private `c-ip` lowers the confidence instead of being trusted |
+| Same site | No source pairs requests across sites; the researchers' chain runs against one site. HTTP.sys keeps one cache for all sites. | Pairs only within one site; each half is still reported alone |
+| HTTP/1.x replies | Microsoft and the researchers: the over-read is in the HTTP/2 and HTTP/3 code. Lupovis' scanner lookalike is HTTP/1.1. | A reply logged as `HTTP/1.x` lowers a pair to Medium / Low and a trigger `Range` to Medium |
+| How the over-read reply is logged | Elastic and the BLuef0x27 kit: 206 with Win32 998. The researchers mention only Win32 0 on the 404. One community lab logged malformed range replies as 200. No source documents `sc-bytes`, `time-taken` or HTTPERR for it. | Correlates on 206 only; 998 raises confidence; a lone 998 reply (206 or 200) is one condition of I2B-LOG-004 (Medium); `sc-bytes` above what the file and its ranges can give is inferred from "as long as the whole file" |
 | Meaning of 1316 "Viewstate was invalid" | Mandiant: the key matched and the payload was deserialized. Elastic: also logged for ViewState under an old key. | Medium; High only when the logged payload shows code-execution markers |
 | Per-binding disable | Kudelski: `sslFlags` 4 / 16 cover only changed bindings. Stingrai: `netsh http` `disablehttp2` / `disablequic`. All others: only the registry change stops both the over-read and the crash. | Bindings are context; only the three registry values at DWORD 0 count as the workaround |
 | HTTP/3 default | Kudelski: off on Server 2022 unless `EnableHttp3` = 1. Stingrai: "may be on by default on later versions". | A missing value is not treated as off |
@@ -143,6 +148,12 @@ Read at README or rule level, or through defensive summaries of the code; nothin
 - How IIS logs the over-read reply (206, Win32 998) comes from Elastic and one lab that disagrees; the
   `sc-bytes` check is an inference from the researchers' description.
 - A clean report is not proof that no key leaked. See the Limitations section of the [README](../README.md).
+- Some thresholds are design choices, not sourced facts, and are named as such in the code: 4 KB plus 256
+  bytes per part of slack over the expected body; at most 64 parts and 512 characters in a `Range` value;
+  Low confidence for one I2B-LOG-004 condition and Moderate for two or more; the 50 000-entry identity cache,
+  500 000 analysed lines and 250 paired clients. None of them raises a finding on its own.
+- The chain rows (I2B-CHAIN-001) are ordered in time only. Event 1316 and process events carry no request ID,
+  so a link to a log pair is an overlap, not proof of cause.
 
 ## Report a wrong or missing detection
 

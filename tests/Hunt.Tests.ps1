@@ -367,9 +367,13 @@ Describe 'IIS log hunt' {
             [IO.File]::WriteAllLines($p, [string[]]$Lines)
             $p
         }
-        function Find-In([string[]]$Lines, [scriptblock]$SizeOf) { @(Find-Iis2BleedLogHit -Files (New-Log $Lines) -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf $SizeOf) }
+        function Find-In([string[]]$Lines, [scriptblock]$SizeOf, [string[]]$Trusted) {
+            $nets = @($Trusted | Where-Object { $_ } | ForEach-Object { ConvertTo-IpNet $_ })
+            @(Find-Iis2BleedLogHit -Files (New-Log $Lines) -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf $SizeOf -TrustedNets $nets)
+        }
         $script:Pattern = 'IIS log: staging request then range reply (IIS2Bleed pattern)'
         $script:Probe = 'IIS log: 8.3 short name of a protected file requested'
+        $script:Suspect = 'IIS log: suspicious HTTP.sys range response'
         $script:h = '#Fields: date time s-ip cs-method cs-uri-stem cs-uri-query s-port cs-username c-ip cs(User-Agent) cs(Referer) sc-status sc-substatus sc-win32-status time-taken'
         $script:Log = New-Log @(
             '#Software: Microsoft Internet Information Services 10.0', $h
@@ -400,10 +404,14 @@ Describe 'IIS log hunt' {
     It 'counts other short-name requests as Info only' {
         @($Rows | Where-Object { $_.Check -eq 'IIS log: 8.3 short-name or config requests' -and $_.Severity -eq 'Info' }).Count | Should -Be 1
     }
-    It 'reports a lone 206 with Win32 998 as Medium' {
-        $r = @($Rows | Where-Object Check -eq 'IIS log: reply with Win32 status 998')
+    It 'reports a lone 206 with Win32 998 as Medium, one condition, Low confidence (I2B-LOG-004)' {
+        $r = @($Rows | Where-Object Check -eq $Suspect)
         $r.Count | Should -Be 1
         $r[0].Detail | Should -Match '192\.0\.2\.11'
+        $r[0].Detail | Should -Match 'Conditions observed \(1\).*Win32 status 998'
+        $r[0].Severity | Should -Be 'Medium'
+        $r[0].Confidence | Should -Be 'Low'
+        $r[0].RuleId | Should -Be 'I2B-LOG-004'
     }
     It 'ignores ordinary partial content and lines before the window' {
         ($Rows.Detail -join ' ') | Should -Not -Match '192\.0\.2\.10|192\.0\.2\.99'
@@ -412,12 +420,14 @@ Describe 'IIS log hunt' {
         $Seen.ContainsKey('sc-win32-status') | Should -BeTrue
         $Seen.ContainsKey('cs-version') | Should -BeFalse
     }
-    It 'gives Moderate confidence to a 206 minutes later without Win32 998' {
-        $r = Find-In @($h
+    It 'never gives High on an address and a status alone: a 206 minutes later without evidence is Medium / Low (I2B-LOG-002)' {
+        $r = @(Find-In @($h
             '2026-12-09 10:00:00 10.0.0.5 GET /WEB~1.CON - 443 - 203.0.113.9 x - 404 0 0 1'
-            '2026-12-09 10:04:00 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1')
-        $r[0].Severity | Should -Be 'High'
-        $r[0].Confidence | Should -Be 'Moderate'
+            '2026-12-09 10:04:00 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1') | Where-Object Check -eq $Pattern)
+        $r[0].Severity | Should -Be 'Medium'
+        $r[0].Confidence | Should -Be 'Low'
+        $r[0].RuleId | Should -Be 'I2B-LOG-002'
+        $r[0].Detail | Should -Match 'a 206 alone is not confirmation'
     }
     It 'does not correlate a 206 outside the window' {
         $r = Find-In @($h
@@ -448,7 +458,9 @@ Describe 'IIS log hunt' {
             '2026-12-09 10:02:00 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1'
             '2026-12-09 10:04:00 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 998 1')
         $p = @($r | Where-Object Check -eq $Pattern)
-        $p[0].Confidence | Should -Be 'High'
+        $p[0].Severity | Should -Be 'High'
+        $p[0].Confidence | Should -Be 'Moderate'
+        $p[0].RuleId | Should -Be 'I2B-LOG-002'
         $p[0].Detail | Should -Match '240 s later'
     }
     It 'correlates a split config requested by its real name (404.7)' {
@@ -457,7 +469,9 @@ Describe 'IIS log hunt' {
             '2026-12-09 10:00:05 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 206 0 0 1')
         $p = @($r | Where-Object Check -eq $Pattern)
         $p.Count | Should -Be 1
-        $p[0].Confidence | Should -Be 'High'
+        $p[0].Severity | Should -Be 'High'
+        $p[0].Confidence | Should -Be 'Moderate'
+        $p[0].RuleId | Should -Be 'I2B-LOG-001'
     }
     It 'treats a real-name config request that was not refused as ordinary' {
         $r = Find-In @($h
@@ -479,22 +493,39 @@ Describe 'IIS log hunt' {
         $p = @($r | Where-Object Check -eq $Pattern)
         $p[0].Severity | Should -Be 'Medium'
         $p[0].Confidence | Should -Be 'Low'
-        $p[0].Detail | Should -Match 'X-Forwarded-For'
+        $p[0].Detail | Should -Match 'private address'
     }
-    It 'uses X-Forwarded-For behind a proxy to keep clients apart' {
-        $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'
+    It 'does not merge two clients behind one untrusted proxy into a high-confidence chain' {
+        $lines = @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'
             '2026-12-09 10:00:00 GET /WEB~1.CON 10.0.0.9 203.0.113.50 404 0 0'
             '2026-12-09 10:00:05 GET /a.png 10.0.0.9 198.51.100.60 206 0 0')
-        @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
-        @($r | Where-Object Check -eq $Probe)[0].Detail | Should -Match '203\.0\.113\.50'
+        $p = @(Find-In $lines | Where-Object Check -eq $Pattern)
+        $p.Count | Should -Be 1
+        $p[0].Severity | Should -Be 'Medium'
+        $p[0].Confidence | Should -Be 'Low'
+        $p[0].Detail | Should -Match 'not in -TrustedProxy'
     }
-    It 'uses the address the proxy added, not one the client put first in X-Forwarded-For' {
+    It 'keeps two clients behind a trusted proxy apart' {
+        $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'
+            '2026-12-09 10:00:00 GET /WEB~1.CON 10.0.0.9 203.0.113.50 404 0 0'
+            '2026-12-09 10:00:05 GET /a.png 10.0.0.9 198.51.100.60 206 0 0') -Trusted '10.0.0.0/24'
+        @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
+        @($r | Where-Object Check -eq $Probe)[0].Detail | Should -Match 'Client 203\.0\.113\.50 \(via trusted proxy 10\.0\.0\.9\)'
+    }
+    It 'uses the address the trusted proxy added, not one the client put first in X-Forwarded-For' {
         $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'
             '2026-12-09 10:00:00 GET /WEB~1.CON 10.0.0.9 1.1.1.1,+203.0.113.50 404 0 0'
-            '2026-12-09 10:00:01 GET /a.png 10.0.0.9 2.2.2.2,+203.0.113.50 206 0 998')
+            '2026-12-09 10:00:01 GET /a.png 10.0.0.9 2.2.2.2,+203.0.113.50 206 0 998') -Trusted '10.0.0.9'
         $p = @($r | Where-Object Check -eq $Pattern)
         $p.Count | Should -Be 1
         $p[0].Detail | Should -Match 'Client 203\.0\.113\.50'
+        $p[0].Confidence | Should -Be 'High'
+    }
+    It 'walks a chain of trusted proxies from the right' {
+        $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'
+            '2026-12-09 10:00:00 GET /WEB~1.CON 10.0.0.9 203.0.113.50,+10.1.0.4 404 0 0'
+            '2026-12-09 10:00:01 GET /a.png 10.0.0.9 203.0.113.50,+10.1.0.4 206 0 998') -Trusted '10.0.0.9', '10.1.0.0/16'
+        @($r | Where-Object Check -eq $Pattern)[0].Detail | Should -Match 'Client 203\.0\.113\.50'
     }
     It 'does not count a real-name config request as staging when the file does not exist' {
         $lines = @($h
@@ -507,7 +538,7 @@ Describe 'IIS log hunt' {
         $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip sc-win32-status sc-status'
             '2026-12-09 10:00:00 GET /favicon.ico 203.0.113.9 0 206', '2026-12-09 10:00:01 GET /favicon.ico 203.0.113.9 0 206'
             '2026-12-09 10:00:02 GET /favicon.ico 203.0.113.9 0 206', '2026-12-09 10:00:03 GET /favicon.ico 203.0.113.9 0 206')
-        @($r | Where-Object Check -eq 'IIS log: repeated 206 for one small static file').Count | Should -Be 1
+        @($r | Where-Object { $_.Check -eq $Suspect -and $_.Detail -match 'partial responses for /favicon\.ico' }).Count | Should -Be 1
     }
     It 'does not let a public client pick its identity with X-Forwarded-For' {
         $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip X-Forwarded-For sc-status sc-substatus sc-win32-status'
@@ -525,19 +556,21 @@ Describe 'IIS log hunt' {
         $r = Find-In @('#Fields: date time cs-method cs-uri-stem c-ip sc-status sc-substatus sc-win32-status sc-bytes'
             '2026-12-09 10:00:00 GET /logo.png 198.51.100.20 206 0 0 30000'
             '2026-12-09 10:00:01 GET /logo.png 198.51.100.21 206 0 0 9000') { 10000 }
-        $o = @($r | Where-Object Check -eq 'IIS log: 206 larger than the file')
+        $o = @($r | Where-Object Check -eq $Suspect)
         $o.Count | Should -Be 1
         $o[0].Detail | Should -Match '198\.51\.100\.20'
+        $o[0].Detail | Should -Match 'larger than the file.*Range not logged'
+        $o[0].EvidenceType | Should -Be 'PotentialDataExfiltration'
     }
     It 'flags four 206 responses for one small static file within a minute, unless the file is too large to be a vehicle' {
         $lines = @('#Fields: date time cs-method cs-uri-stem c-ip sc-status sc-substatus sc-win32-status'
             '2026-12-09 10:00:00 GET /favicon.ico 198.51.100.30 206 0 0', '2026-12-09 10:00:10 GET /favicon.ico 198.51.100.30 206 0 0'
             '2026-12-09 10:00:20 GET /favicon.ico 198.51.100.30 206 0 0', '2026-12-09 10:00:30 GET /favicon.ico 198.51.100.30 206 0 0'
             '2026-12-09 10:00:00 GET /hero.jpg 198.51.100.31 206 0 0', '2026-12-09 10:05:00 GET /hero.jpg 198.51.100.31 206 0 0')
-        $b = @(Find-In $lines | Where-Object Check -eq 'IIS log: repeated 206 for one small static file')
+        $b = @(Find-In $lines | Where-Object Check -eq $Suspect)
         $b.Count | Should -Be 1
         $b[0].Detail | Should -Match '198\.51\.100\.30'
-        @(Find-In $lines { 1MB } | Where-Object Check -eq 'IIS log: repeated 206 for one small static file').Count | Should -Be 0
+        @(Find-In $lines { 1MB } | Where-Object Check -eq $Suspect).Count | Should -Be 0
     }
     It 'does not correlate a 200 with Win32 998 (one community lab), but reports it as Medium' {
         $r = Find-In @($h
@@ -545,7 +578,7 @@ Describe 'IIS log hunt' {
             '2026-12-09 10:00:05 10.0.0.5 GET /a.png - 443 - 203.0.113.9 x - 200 0 998 1')
         @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
         @($r | Where-Object Check -eq $Probe).Count | Should -Be 1
-        @($r | Where-Object Check -eq 'IIS log: reply with Win32 status 998').Count | Should -Be 1
+        @($r | Where-Object { $_.Check -eq $Suspect -and $_.Detail -match 'logged as 200' }).Count | Should -Be 1
     }
     It 'flags a logged Range header with the trigger shape (custom field)' {
         $r = Find-In @('#Fields: date time s-ip cs-method cs-uri-stem c-ip sc-status sc-win32-status Range'
@@ -563,5 +596,382 @@ Describe 'IIS log hunt' {
     }
     It 'returns nothing for an unreadable path without throwing' {
         { Find-Iis2BleedLogHit -Files (Join-Path $TestDrive 'missing.log') -SinceUtc ([datetime]::MinValue) -SeenFields @{} } | Should -Not -Throw
+    }
+}
+
+Describe 'Correlation windows, sites and evidence (I2B-LOG-001 / 002)' {
+    BeforeAll {
+        function New-Log([string[]]$Lines) {
+            $p = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.log')
+            [IO.File]::WriteAllLines($p, [string[]]$Lines)
+            $p
+        }
+        function Find-In([string[]]$Lines, [scriptblock]$SizeOf) { @(Find-Iis2BleedLogHit -Files (New-Log $Lines) -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf $SizeOf) }
+        $script:Pattern = 'IIS log: staging request then range reply (IIS2Bleed pattern)'
+        $script:H = '#Fields: date time s-sitename cs-method cs-uri-stem c-ip cs-version sc-status sc-substatus sc-win32-status sc-bytes Range'
+        function Pair([string]$ReplyTime, [string]$Win32 = '0', [string]$Version = 'HTTP/2', [string]$Site = 'W3SVC1') {
+            @(Find-In @($H
+                '2026-12-09 10:00:00 W3SVC1 GET /WEB~1.CON 203.0.113.9 HTTP/2 404 0 0 300 -'
+                "2026-12-09 $ReplyTime $Site GET /a.png 203.0.113.9 $Version 206 0 $Win32 900 -") | Where-Object Check -eq $Pattern)
+        }
+    }
+    It 'pairs a 206 <Gap> after staging as <Rule> with <Sev> / <Conf> (Win32 <W>)' -ForEach @(
+        @{ Gap = '5 s';   Time = '10:00:05'; W = '0';   Rule = 'I2B-LOG-001'; Sev = 'High';   Conf = 'Moderate' }
+        @{ Gap = '5 s';   Time = '10:00:05'; W = '998'; Rule = 'I2B-LOG-001'; Sev = 'High';   Conf = 'High' }
+        @{ Gap = '30 s';  Time = '10:00:30'; W = '0';   Rule = 'I2B-LOG-001'; Sev = 'High';   Conf = 'Moderate' }
+        @{ Gap = '31 s';  Time = '10:00:31'; W = '0';   Rule = 'I2B-LOG-002'; Sev = 'Medium'; Conf = 'Low' }
+        @{ Gap = '31 s';  Time = '10:00:31'; W = '998'; Rule = 'I2B-LOG-002'; Sev = 'High';   Conf = 'Moderate' }
+        @{ Gap = '600 s'; Time = '10:10:00'; W = '0';   Rule = 'I2B-LOG-002'; Sev = 'Medium'; Conf = 'Low' }
+    ) {
+        $p = @(Pair $Time $W)
+        $p.Count | Should -Be 1
+        $p[0].RuleId | Should -Be $Rule
+        $p[0].Severity | Should -Be $Sev
+        $p[0].Confidence | Should -Be $Conf
+    }
+    It 'does not pair a 206 601 s after staging' {
+        @(Pair '10:10:01').Count | Should -Be 0
+    }
+    It 'does not pair a staging request on one site with a reply on another site' {
+        @(Pair '10:00:05' '998' 'HTTP/2' 'W3SVC2').Count | Should -Be 0
+    }
+    It 'keeps sites apart by log folder when s-sitename is not logged' {
+        $d1 = Join-Path $TestDrive 'W3SVC1'; $d2 = Join-Path $TestDrive 'W3SVC2'; New-Item -ItemType Directory -Force $d1, $d2 | Out-Null
+        $f = '#Fields: date time cs-method cs-uri-stem c-ip sc-status sc-substatus sc-win32-status'
+        [IO.File]::WriteAllLines("$d1\u_ex1.log", [string[]]@($f, '2026-12-09 10:00:00 GET /WEB~1.CON 203.0.113.9 404 0 0'))
+        [IO.File]::WriteAllLines("$d2\u_ex1.log", [string[]]@($f, '2026-12-09 10:00:05 GET /a.png 203.0.113.9 206 0 998'))
+        $r = @(Find-Iis2BleedLogHit -Files "$d1\u_ex1.log", "$d2\u_ex1.log" -SinceUtc ([datetime]::MinValue) -SeenFields @{})
+        @($r | Where-Object Check -eq $Pattern).Count | Should -Be 0
+        @($r | Where-Object Check -eq 'IIS log: suspicious HTTP.sys range response')[0].Detail | Should -Match 'on site W3SVC2'
+    }
+    It 'lowers a reply logged as HTTP/1.1 to Medium / Low: the over-read needs HTTP/2 or HTTP/3' {
+        $p = @(Pair '10:00:05' '998' 'HTTP/1.1')
+        $p[0].Severity | Should -Be 'Medium'
+        $p[0].Confidence | Should -Be 'Low'
+        $p[0].Detail | Should -Match 'does not reach the bug'
+    }
+    It 'counts a reply larger than the file as evidence' {
+        $p = @(Find-In @($H
+            '2026-12-09 10:00:00 W3SVC1 GET /WEB~1.CON 203.0.113.9 HTTP/2 404 0 0 300 -'
+            '2026-12-09 10:00:05 W3SVC1 GET /a.png 203.0.113.9 HTTP/2 206 0 0 30000 -') { 10000 } | Where-Object Check -eq $Pattern)
+        $p[0].Confidence | Should -Be 'High'
+        $p[0].EvidenceType | Should -Be 'PotentialDataExfiltration'
+        $p[0].Detail | Should -Match 'sent 30000 bytes'
+    }
+    It 'carries client, site and time for the chain correlation' {
+        $p = @(Pair '10:00:05' '998')
+        $p[0].ClientIp | Should -Be '203.0.113.9'
+        $p[0].SiteKey | Should -Be 'W3SVC1'
+        $p[0].TimeUtc | Should -Be ([datetime]::new(2026, 12, 9, 10, 0, 5, [DateTimeKind]::Utc))
+    }
+}
+
+Describe 'Range parser and benign partial downloads' {
+    It 'parses <Range> into <Count> part(s), trigger <Trigger>' -ForEach @(
+        @{ Range = 'bytes=99710-,512-'; Count = 2; Trigger = $true }
+        @{ Range = 'BYTES=99710-,+512-'; Count = 2; Trigger = $true }
+        @{ Range = 'bytes=0-499'; Count = 1; Trigger = $false }
+        @{ Range = 'bytes=-500'; Count = 1; Trigger = $false }
+        @{ Range = 'bytes=0-0,-1'; Count = 2; Trigger = $false }
+        @{ Range = 'bytes=512-,99710-'; Count = 2; Trigger = $false }
+        @{ Range = 'bytes=99710-,512-,0-'; Count = 3; Trigger = $false }
+        @{ Range = 'bytes=99710-,512-600'; Count = 2; Trigger = $false }
+        @{ Range = 'bytes=0-1,,2-3'; Count = 2; Trigger = $false }
+    ) {
+        $s = Get-RangeShape $Range
+        $s.Count | Should -Be $Count
+        $s.Trigger | Should -Be $Trigger
+    }
+    It 'rejects the malformed value <Name>' -ForEach @(
+        @{ Name = 'empty'; Range = '' }, @{ Name = 'another unit'; Range = 'items=0-1' }, @{ Name = 'letters'; Range = 'bytes=abc-' }
+        @{ Name = 'end before start'; Range = 'bytes=500-100' }, @{ Name = 'a bare dash'; Range = 'bytes=-' }, @{ Name = 'three numbers'; Range = 'bytes=1-2-3' }
+        @{ Name = 'a 19-digit offset'; Range = 'bytes=1234567890123456789-' }, @{ Name = 'a negative number'; Range = 'bytes=--5' }
+        @{ Name = '65 parts'; Range = 'bytes=' + ((1..65 | ForEach-Object { "$_-$_" }) -join ',') }
+        @{ Name = 'a 600-character value'; Range = 'bytes=' + ('0-1,' * 150) }
+    ) {
+        Get-RangeShape $Range | Should -BeNullOrEmpty
+        Test-OverreadRange $Range | Should -BeFalse
+    }
+    It 'computes the body a correct server sends' {
+        Get-RangeBodyLength (Get-RangeShape 'bytes=0-499') 10000 | Should -Be 500
+        Get-RangeBodyLength (Get-RangeShape 'bytes=-500') 10000 | Should -Be 500
+        Get-RangeBodyLength (Get-RangeShape 'bytes=9000-') 10000 | Should -Be 1000
+        Get-RangeBodyLength (Get-RangeShape 'bytes=0-,0-') 10000 | Should -Be 20000
+        Get-RangeBodyLength (Get-RangeShape 'bytes=10000-,512-') 10000 | Should -Be 9488   # the trigger: the first part is unsatisfiable
+    }
+    It 'does not call a 206 for overlapping ranges oversized when Range is logged' {
+        $r = [pscustomobject]@{ Status = '206'; BytesSent = '20600'; Range = 'bytes=0-,0-'; TimestampUtc = [datetime]'2026-12-09' }
+        Get-Oversize $r { 10000 } | Should -BeNullOrEmpty
+        $r.Range = 'bytes=0-'
+        Get-Oversize $r { 10000 } | Should -Not -BeNullOrEmpty
+    }
+    It 'does not judge size when the file changed after the request, is missing or unknown' {
+        $r = [pscustomobject]@{ Status = '206'; BytesSent = '30000'; Range = ''; TimestampUtc = [datetime]'2026-12-09' }
+        Get-Oversize $r { [pscustomobject]@{ Length = 10000; LastWriteUtc = [datetime]'2026-12-10' } } | Should -BeNullOrEmpty
+        Get-Oversize $r { [pscustomobject]@{ Length = 10000; LastWriteUtc = [datetime]'2026-12-01' } } | Should -Not -BeNullOrEmpty
+        Get-Oversize $r { -1 } | Should -BeNullOrEmpty
+        Get-Oversize $r { $null } | Should -BeNullOrEmpty
+        Get-Oversize $r $null | Should -BeNullOrEmpty
+    }
+    It 'ignores ordinary partial downloads: a video, a resumed download, a single 206 for an image' {
+        $r = @(Find-Iis2BleedLogHit -Files (New-Item -ItemType File -Force (Join-Path $TestDrive 'benign.log') -Value (@(
+            '#Fields: date time cs-method cs-uri-stem c-ip cs-version sc-status sc-substatus sc-win32-status sc-bytes Range'
+            '2026-12-09 10:00:00 GET /movie.mp4 203.0.113.9 HTTP/2 206 0 0 1048576 bytes=0-1048575'
+            '2026-12-09 10:00:01 GET /setup.zip 203.0.113.9 HTTP/2 206 0 0 5000 bytes=95000-'
+            '2026-12-09 10:00:02 GET /logo.png 203.0.113.9 HTTP/2 206 0 0 500 bytes=0-499') -join "`r`n")).FullName -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf { param($r) if ($r.UriStem -eq '/movie.mp4') { 10MB } else { 100000 } })
+        $r.Count | Should -Be 0
+    }
+}
+
+Describe 'Malformed and hostile log input' {
+    BeforeAll {
+        function New-Log([string[]]$Lines) {
+            $p = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.log')
+            [IO.File]::WriteAllLines($p, [string[]]$Lines)
+            $p
+        }
+    }
+    It 'survives short lines, bad timestamps, data before #Fields and a missing status column' {
+        $f = New-Log @('2026-12-09 10:00:00 GET /WEB~1.CON 203.0.113.9 404 0 0'
+            '#Fields: date time cs-method cs-uri-stem c-ip sc-status sc-substatus sc-win32-status'
+            'garbage /WEB~1.CON'
+            'notadate 99:99:99 GET /WEB~1.CON 203.0.113.9 404 0 0'
+            '2026-12-09 10:00:01 GET /WEB~1.CON'
+            '#Fields: date time cs-method cs-uri-stem c-ip'
+            '2026-12-09 10:00:02 GET /WEB~1.CON 203.0.113.9')
+        { Find-Iis2BleedLogHit -Files $f -SinceUtc ([datetime]::MinValue) -SeenFields @{} } | Should -Not -Throw
+        @(Find-Iis2BleedLogHit -Files $f -SinceUtc ([datetime]::MinValue) -SeenFields @{} | Where-Object Severity -eq 'High').Count | Should -Be 0
+    }
+    It 'skips a line over 32 KB' {
+        $f = New-Log @('#Fields: date time cs-method cs-uri-stem c-ip sc-status sc-substatus sc-win32-status'
+            ('2026-12-09 10:00:00 GET /WEB~1.CON' + ('A' * 40000) + ' 203.0.113.9 404 0 0'))
+        @(Select-W3CRecord $f $LogPrefilter ([datetime]::MinValue) $null $null).Count | Should -Be 0
+    }
+    It 'caps the clients checked and the records read, and says so' {
+        $lines = @('#Fields: date time cs-method cs-uri-stem c-ip sc-status sc-substatus sc-win32-status') + @(1..300 | ForEach-Object { "2026-12-09 10:00:00 GET /WEB~1.CON 203.0.$([math]::Floor($_ / 250)).$($_ % 250) 404 0 0" })
+        $f = New-Log $lines
+        $r = @(Find-Iis2BleedLogHit -Files $f -SinceUtc ([datetime]::MinValue) -SeenFields @{} -MaxClients 50 -MaxRecords 100)
+        @($r | Where-Object RuleId -eq 'I2B-COV-016').Count | Should -Be 1
+        @($r | Where-Object RuleId -eq 'I2B-COV-017').Count | Should -Be 1
+        @($r | Where-Object { $_.Check -eq 'IIS log: 8.3 short name of a protected file requested' }).Count | Should -Be 11   # 10 listed and one "more" row
+    }
+    It 'does not let a forged client address in the URL match the address regex' {
+        $f = New-Log @('#Fields: date time cs-method cs-uri-stem c-ip sc-status sc-substatus sc-win32-status'
+            '2026-12-09 10:00:00 GET /WEB~1.CON 203.0.113.9 404 0 0'
+            '2026-12-09 10:00:05 GET /x/203.0.113.9/a.png 198.51.100.1 206 0 998')
+        @(Find-Iis2BleedLogHit -Files $f -SinceUtc ([datetime]::MinValue) -SeenFields @{} | Where-Object RuleId -in 'I2B-LOG-001', 'I2B-LOG-002').Count | Should -Be 0
+    }
+}
+
+Describe 'Client identity and trusted proxies' {
+    It 'reads <Text> as <Ip>' -ForEach @(
+        @{ Text = '203.0.113.5'; Ip = '203.0.113.5' }, @{ Text = '+203.0.113.5'; Ip = '203.0.113.5' }, @{ Text = '203.0.113.5:443'; Ip = '203.0.113.5' }
+        @{ Text = '[2001:db8::1]:443'; Ip = '2001:db8::1' }, @{ Text = '2001:DB8::1'; Ip = '2001:db8::1' }
+    ) {
+        ConvertTo-IpText $Text | Should -Be $Ip
+    }
+    It 'rejects <Text>' -ForEach @(@{ Text = '1' }, @{ Text = 'unknown' }, @{ Text = '999.1.1.1' }, @{ Text = '' }, @{ Text = '1.2.3' }, @{ Text = ('1' * 80) }) {
+        ConvertTo-IpText $Text | Should -BeNullOrEmpty
+    }
+    It 'parses -TrustedProxy entries and refuses bad ones' {
+        (ConvertTo-IpNet '10.0.0.0/8').Prefix | Should -Be 8
+        (ConvertTo-IpNet '10.0.0.9').Prefix | Should -Be 32
+        (ConvertTo-IpNet '2001:db8::/32').Prefix | Should -Be 32
+        foreach ($bad in '10.0.0.0/33', '0.0.0.0/0', 'proxy', '10.0.0.0/x', '') { ConvertTo-IpNet $bad | Should -BeNullOrEmpty -Because $bad }
+    }
+    It 'matches addresses in CIDR ranges' {
+        $n = @(ConvertTo-IpNet '10.1.0.0/16'; ConvertTo-IpNet '2001:db8::/32'; ConvertTo-IpNet '192.0.2.7')
+        Test-IpInNet '10.1.255.3' $n | Should -BeTrue
+        Test-IpInNet '10.2.0.1' $n | Should -BeFalse
+        Test-IpInNet '2001:db8:1::5' $n | Should -BeTrue
+        Test-IpInNet '192.0.2.7' $n | Should -BeTrue
+        Test-IpInNet '192.0.2.8' $n | Should -BeFalse
+        Test-IpInNet '10.1.0.1' @() | Should -BeFalse
+    }
+    It 'resolves <Name>' -ForEach @(
+        @{ Name = 'a public c-ip, ignoring its X-Forwarded-For'; CIp = '203.0.113.9'; Xff = '1.1.1.1'; T = @(); Client = '203.0.113.9'; Trust = 'Direct' }
+        @{ Name = 'a private c-ip without -TrustedProxy'; CIp = '10.0.0.9'; Xff = '203.0.113.50'; T = @(); Client = '10.0.0.9'; Trust = 'Uncertain' }
+        @{ Name = 'a trusted proxy'; CIp = '10.0.0.9'; Xff = '203.0.113.50'; T = @('10.0.0.9'); Client = '203.0.113.50'; Trust = 'Forwarded' }
+        @{ Name = 'a spoofed first entry'; CIp = '10.0.0.9'; Xff = '6.6.6.6,+203.0.113.50'; T = @('10.0.0.9'); Client = '203.0.113.50'; Trust = 'Forwarded' }
+        @{ Name = 'a proxy chain'; CIp = '10.0.0.9'; Xff = '203.0.113.50,+10.1.0.4'; T = @('10.0.0.9', '10.1.0.0/16'); Client = '203.0.113.50'; Trust = 'Forwarded' }
+        @{ Name = 'an untrusted hop in the chain'; CIp = '10.0.0.9'; Xff = '203.0.113.50,+10.1.0.4'; T = @('10.0.0.9'); Client = '10.1.0.4'; Trust = 'Forwarded' }
+        @{ Name = 'a malformed forwarded entry'; CIp = '10.0.0.9'; Xff = '203.0.113.50,+bogus'; T = @('10.0.0.9'); Client = '10.0.0.9'; Trust = 'Uncertain' }
+        @{ Name = 'a trusted proxy without X-Forwarded-For'; CIp = '10.0.0.9'; Xff = ''; T = @('10.0.0.9'); Client = '10.0.0.9'; Trust = 'Uncertain' }
+        @{ Name = 'a malformed c-ip'; CIp = 'x'; Xff = ''; T = @(); Client = 'x'; Trust = 'Uncertain' }
+    ) {
+        $id = Resolve-ClientIdentity $CIp $Xff @($T | ForEach-Object { ConvertTo-IpNet $_ })
+        $id.Client | Should -Be $Client
+        $id.Trust | Should -Be $Trust
+        $id.Source | Should -Be $CIp
+    }
+}
+
+Describe 'Machine-key exposure conclusions (I2B-KEY-001 to 004)' {
+    BeforeAll {
+        $script:Open = Get-LeakRoute 'web.config' 6KB $true 'WEB~1.CON' $false
+        $script:Unknown = Get-LeakRoute 'web.config' 6KB $null '' $false
+        $script:NoShort = Get-LeakRoute 'web.config' 6KB $false '' $false
+        $script:Protected = Get-LeakRoute 'web.config' 6KB $true 'WEB~1.CON' $true
+        $script:Split = Get-LeakRoute 'keys.config' 1KB $null '' $true
+    }
+    It 'concludes <Want> for <Case>' -ForEach @(
+        @{ Case = 'an open route on an unpatched server';         R = 'Open';      P = $false; Off = $false; Inh = $false; Want = 'PotentiallyLeakable' }
+        @{ Case = 'a split config on an unpatched server';        R = 'Split';     P = $false; Off = $false; Inh = $false; Want = 'PotentiallyLeakable' }
+        @{ Case = 'an unreadable 8.3 name';                       R = 'Unknown';   P = $false; Off = $false; Inh = $false; Want = 'RouteNotEstablished' }
+        @{ Case = 'a missing 8.3 alias';                          R = 'NoShort';   P = $false; Off = $false; Inh = $false; Want = 'NoPublishedRouteDetected' }
+        @{ Case = 'a protected route ("~" rule)';                 R = 'Protected'; P = $false; Off = $false; Inh = $false; Want = 'NoPublishedRouteDetected' }
+        @{ Case = 'HTTP/2 and HTTP/3 disabled';                   R = 'Open';      P = $false; Off = $true;  Inh = $false; Want = 'NoPublishedRouteDetected' }
+        @{ Case = 'a patched server';                             R = 'Open';      P = $true;  Off = $false; Inh = $false; Want = 'NoPublishedRouteDetected' }
+        @{ Case = 'a build that predates HTTP/2';                 R = 'Open';      P = $null;  Off = $false; Inh = $false; Want = 'NoPublishedRouteDetected' }
+        @{ Case = 'an inherited framework key';                   R = 'Open';      P = $false; Off = $false; Inh = $true;  Want = 'NoPublishedRouteDetected' }
+    ) {
+        $route = Get-Variable -Name $R -ValueOnly
+        (Get-KeyExposure $route $P $Off $Inh).Conclusion | Should -Be $Want
+    }
+    It 'never says a key was stolen' {
+        $Source | Should -Not -Match 'key (was|has been) (stolen|taken|compromised)'
+    }
+    It 'fingerprints an explicit key in memory without exposing it, the same for the same key' {
+        $k = '0123456789ABCDEF0123456789ABCDEF'
+        $a = Get-WebConfigLeakInfo "<machineKey validationKey=""$k"" decryptionKey=""$k"" />"
+        $b = Get-WebConfigLeakInfo "<machineKey decryption=""AES"" validationKey=""$($k.ToLower())"" decryptionKey=""$k"" />"
+        $c = Get-WebConfigLeakInfo '<machineKey validationKey="FEDCBA9876543210FEDCBA9876543210" />'
+        $a.KeyId | Should -Be $b.KeyId
+        $a.KeyId | Should -Not -Be $c.KeyId
+        $a.KeyId | Should -Not -Match $k
+        (Get-WebConfigLeakInfo '<machineKey validationKey="AutoGenerate,IsolateApps" />').KeyId | Should -BeNullOrEmpty
+    }
+    It 'sees appSettings secrets by name, not ordinary settings' {
+        (Get-WebConfigLeakInfo '<appSettings><add key="StripeSecretKey" value="sk_live_abcdefgh123" /></appSettings>').AppSecret | Should -BeTrue
+        (Get-WebConfigLeakInfo '<appSettings><add key="Api_Key" value="0123456789" /></appSettings>').AppSecret | Should -BeTrue
+        (Get-WebConfigLeakInfo '<appSettings><add key="PageSize" value="20" /></appSettings>').AppSecret | Should -BeFalse
+        (Get-WebConfigLeakInfo '<appSettings><add key="TokenLifetime" value="60" /></appSettings>').AppSecret | Should -BeFalse
+    }
+    It 'reports mixed HTTPS bindings' {
+        $b = @([pscustomobject]@{ Flags = 4 }, [pscustomobject]@{ Flags = 0 })
+        (Get-BindingSummary $b 1).Mixed | Should -BeTrue
+        (Get-BindingSummary $b 1).Text | Should -Match 'Mixed'
+        (Get-BindingSummary @([pscustomobject]@{ Flags = 20 }) 0).Mixed | Should -BeFalse
+        (Get-BindingSummary @() 2).Mixed | Should -BeFalse
+    }
+}
+
+Describe 'Chain from leak to key use (I2B-CHAIN-001 / 002)' {
+    BeforeAll {
+        $script:T0 = [datetime]::new(2026, 12, 9, 10, 0, 0, [DateTimeKind]::Utc)
+        $script:Leak = New-HuntRow 'IIS log: staging request then range reply (IIS2Bleed pattern)' 'High' 'PotentialDataExfiltration' 'High' 'I2B-LOG-001' 'x' @{ ClientIp = '203.0.113.9'; TimeUtc = $T0; Trust = 'Direct' }
+    }
+    It 'links a ViewState event from the same client after the leak: High / Moderate' {
+        $r = @(Get-ChainFinding @($Leak) @([pscustomobject]@{ TimeUtc = $T0.AddMinutes(2); ClientIp = '203.0.113.9'; Strong = $false }) @() @())
+        $r.Count | Should -Be 1
+        $r[0].RuleId | Should -Be 'I2B-CHAIN-001'
+        $r[0].Severity | Should -Be 'High'
+        $r[0].Confidence | Should -Be 'Moderate'
+        $r[0].Detail | Should -Match 'possible stolen-key reuse.*1 from the same client'
+        $r[0].Detail | Should -Match 'not proof of cause'
+    }
+    It 'gives Low confidence when the activity is from another client, and Medium without strong signs' {
+        $r = @(Get-ChainFinding @($Leak) @([pscustomobject]@{ TimeUtc = $T0.AddMinutes(2); ClientIp = '198.51.100.1'; Strong = $false }) @() @())
+        $r[0].Severity | Should -Be 'Medium'
+        $r[0].Confidence | Should -Be 'Low'
+    }
+    It 'names post-exploitation and a local artifact as stages' {
+        $r = @(Get-ChainFinding @($Leak) @() @([pscustomobject]@{ TimeUtc = $T0.AddMinutes(5); Name = 'cmd.exe'; Shell = $true }) @([pscustomobject]@{ TimeUtc = $T0.AddMinutes(6); Path = 'C:\inetpub\wwwroot\x.aspx'; Strong = $true }))
+        $r[0].Severity | Should -Be 'High'
+        $r[0].EvidenceType | Should -Be 'PostExploitationActivity'
+        $r[0].Detail | Should -Match 'post-exploitation: 1 process'
+        $r[0].Detail | Should -Match 'confirmed local artifact'
+    }
+    It 'ignores activity before the leak' {
+        @(Get-ChainFinding @($Leak) @([pscustomobject]@{ TimeUtc = $T0.AddMinutes(-5); ClientIp = '203.0.113.9'; Strong = $true }) @() @()).Count | Should -Be 0
+    }
+    It 'does not attribute post-exploitation to IIS2Bleed without request evidence' {
+        $r = @(Get-ChainFinding @() @([pscustomobject]@{ TimeUtc = $T0; ClientIp = '203.0.113.9'; Strong = $true }) @() @())
+        $r.Count | Should -Be 1
+        $r[0].RuleId | Should -Be 'I2B-CHAIN-002'
+        $r[0].Severity | Should -Be 'Info'
+        $r[0].Detail | Should -Match 'NemesIIS'
+    }
+    It 'chains from a trigger-shaped Range too, as an attempt' {
+        $try = New-HuntRow 'IIS log: Range header with the IIS2Bleed trigger shape' 'High' 'ExploitationAttempt' 'High' 'I2B-LOG-005' 'x' @{ ClientIp = '203.0.113.9'; TimeUtc = $T0 }
+        $r = @(Get-ChainFinding @($try) @([pscustomobject]@{ TimeUtc = $T0.AddMinutes(1); ClientIp = '203.0.113.9'; Strong = $true }) @() @())
+        $r[0].RuleId | Should -Be 'I2B-CHAIN-001'
+        $r[0].Detail | Should -Match 'exploit-shaped request'
+    }
+    It 'returns nothing when there is nothing to chain' {
+        @(Get-ChainFinding @() @() @() @()).Count | Should -Be 0
+        @(Get-ChainFinding @($Leak) @() @() @()).Count | Should -Be 0
+    }
+}
+
+Describe 'Telemetry coverage (I2B-COV-001 to 014)' {
+    BeforeAll {
+        $script:All = @{}; foreach ($f in 'c-ip', 'cs-uri-stem', 'sc-status', 'sc-substatus', 'sc-win32-status', 'sc-bytes', 'cs-version', 'Range', 'X-Forwarded-For') { $All[$f] = $true }
+    }
+    It 'reports every source as available when it is' {
+        $c = @(Get-TelemetryCoverage $All $true $true $true $true $true $true)
+        $c.Count | Should -Be 14
+        @($c | Where-Object { -not $_.Ok }).Count | Should -Be 0
+    }
+    It 'reports a missing Range field as a gap that is not core (no exit code 3 on its own)' {
+        $s = $All.Clone(); $s.Remove('Range')
+        $r = @(Get-TelemetryCoverage $s $true $true $true $true $true $true | Where-Object RuleId -eq 'I2B-COV-009')
+        $r[0].Ok | Should -BeFalse
+        $r[0].Core | Should -BeFalse
+        $r[0].Detail | Should -Match 'Add Field.*does not change IIS'
+        $r[0].Detail | Should -Match 'not a negative finding'
+    }
+    It 'treats missing core fields and 4688 as core gaps' {
+        $s = @{ 'cs-uri-stem' = $true; 'sc-status' = $true }
+        $core = @(Get-TelemetryCoverage $s $true $false $false $false $true $true | Where-Object { $_.Core -and -not $_.Ok } | ForEach-Object RuleId)
+        $core | Should -Contain 'I2B-COV-002'
+        $core | Should -Contain 'I2B-COV-006'
+        $core | Should -Contain 'I2B-COV-011'
+    }
+    It 'does not guess field coverage without a W3C log, and needs no logs when IIS is absent' {
+        $c = @(Get-TelemetryCoverage @{} $true $false $true $false $true $true)
+        @($c | Where-Object { $_.RuleId -in 'I2B-COV-002', 'I2B-COV-009' }).Count | Should -Be 0
+        @($c | Where-Object RuleId -eq 'I2B-COV-001')[0].Core | Should -BeTrue
+        @(Get-TelemetryCoverage @{} $false $false $true $false $true $true | Where-Object RuleId -eq 'I2B-COV-001')[0].Core | Should -BeFalse
+    }
+    It 'says X-Forwarded-For is logged but unused without -TrustedProxy' {
+        @(Get-TelemetryCoverage $All $true $false $true $true $true $true | Where-Object RuleId -eq 'I2B-COV-010')[0].Detail | Should -Match 'TrustedProxy was not given'
+    }
+    It 'reports coverage only as Info rows in the script' {
+        $Source | Should -Match "Add-Finding 'Telemetry coverage' 'Info'"
+    }
+}
+
+Describe 'Rule IDs, redaction and CSV safety' {
+    It 'gives every Add-Finding call a rule ID' {
+        $calls = @([regex]::Matches($Source, '(?m)^.*\bAdd-Finding\s+[''$].*$') | ForEach-Object { $_.Value })
+        $calls.Count | Should -BeGreaterThan 30
+        foreach ($c in $calls) { $c | Should -Match '-RuleId' -Because $c }
+    }
+    It 'documents every rule ID it uses in docs/IOCS.md' {
+        $iocs = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\docs\IOCS.md') -Raw
+        $ids = @([regex]::Matches($Source, 'I2B-[A-Z]+-\d{3}') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+        $ids.Count | Should -BeGreaterThan 30
+        foreach ($id in $ids) { $iocs | Should -Match $id -Because $id }
+    }
+    It 'redacts <Name>' -ForEach @(
+        @{ Name = 'a validationKey'; Text = 'validationKey="0123456789ABCDEF0123"'; Secret = '0123456789ABCDEF0123' }
+        @{ Name = 'a decryptionKey'; Text = 'decryptionKey=FEDCBA98765432100000'; Secret = 'FEDCBA98765432100000' }
+        @{ Name = 'a storage account key'; Text = 'DefaultEndpointsProtocol=https;AccountName=x;AccountKey=abc123/+def==;'; Secret = 'abc123/\+def==' }
+        @{ Name = 'a client secret'; Text = 'ClientSecret: s3cr3tValue'; Secret = 's3cr3tValue' }
+        @{ Name = 'a bearer token'; Text = 'curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc"'; Secret = 'eyJhbGciOiJIUzI1NiJ9' }
+        @{ Name = 'an api key'; Text = 'app.exe apikey=XYZ12345'; Secret = 'XYZ12345' }
+    ) {
+        $o = Hide-Secret $Text
+        $o | Should -Not -Match $Secret
+        $o | Should -Match '<redacted>'
+    }
+    It 'neutralises <Name> in a CSV cell' -ForEach @(
+        @{ Name = 'a formula after a tab'; Text = "`t=cmd|' /c calc'!A1"; Want = "' =cmd|' /c calc'!A1" }
+        @{ Name = 'a formula after a CR'; Text = "`r+1"; Want = "' +1" }
+        @{ Name = 'line breaks inside'; Text = "a`r`nb"; Want = 'a  b' }
+        @{ Name = 'an escape sequence'; Text = "x$([char]27)[31my"; Want = 'x [31my' }
+    ) {
+        Get-SafeCsvText $Text | Should -Be $Want
     }
 }
