@@ -204,6 +204,13 @@ An indicator outranks exposure, and exposure outranks a coverage gap. Without `-
   either ID (I2B-PATCH-003); finding none does not prove the fix is active.
 - A global `runAllManagedModulesForAllRequests` or `~` deny rule in `applicationHost.config` is taken to
   cover every site; `<location>` scoping is not parsed.
+- Only explicit machineKeys are read: in `web.config` (every site, application and virtual directory, split
+  configs, backups, `configSource`), `applicationHost.config`, `machine.config` and the framework root `web.config`.
+  `AutoGenerate` keys are not read: ASP.NET keeps them in the registry under the application pool identity, not
+  in a file, and no source shows IIS2Bleed leaking them. An app on `AutoGenerate` has no key row.
+- The script checks the server it runs on. Behind a load balancer, run it on every backend node: a patched or
+  HTTP/2-terminating front-end does not cover a node that is unpatched and reachable over HTTP/2 or HTTP/3
+  (I2B-EXP-001, I2B-EXP-004). The front-end itself is not checked.
 - 0x3B and 0x12E also have unrelated causes, and a successful leak with large parts does not crash.
 - No vendor has published IPs, user agents or hashes for IIS2Bleed, so the script has none. The default user
   agents of public tools are named only in a summary of their code, so they are not checked either.
