@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-12
+
+### Added
+- I2B-LOG-006: a 206 logged at most 2 s before a staging request of the same client and site. IIS logs a
+  request when it completes and HTTP/2 runs requests side by side, so the order can flip (Elastic pairs within
+  30 s either way). Medium; confidence Moderate with evidence on the reply, else Low. It also starts a chain row.
+- I2B-LOG-005 lists the distinct second offsets of trigger-shaped Ranges, so a sweep over one file shows at once.
+
+### Changed
+- Docs: IIS writes custom log fields to a new `_x` log file (the script reads it); PenTestIT's Suricata rules in
+  the network table; sources rechecked on 2026-12-12 (CERT-EU 2026-024, Threadlinqs, and what was not used).
+
 ## [1.1.1] - 2026-12-12
 
 ### Changed

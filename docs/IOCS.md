@@ -1,7 +1,7 @@
 # Detection patterns: CVE-2026-145705 (IIS2Bleed)
 
 **No vendor has published indicators of compromise (IPs, domains, user agents, hashes) for IIS2Bleed** as of
-2026-12-11. The IPs and hashes that some pages list next to IIS2Bleed belong to NemesIIS (CVE-2026-142748);
+2026-12-12 (rechecked: Microsoft still lists it as not exploited and it is not in CISA KEV). The IPs and hashes that some pages list next to IIS2Bleed belong to NemesIIS (CVE-2026-142748);
 use [Valystrum NemesIIS Hunt](https://github.com/valystrum/Valystrum-NemesIIS-Hunt) for those. This page
 lists the behaviour patterns the script uses instead.
 
@@ -42,12 +42,14 @@ logged `c-ip`; `X-Forwarded-For` is used only when `c-ip` is in `-TrustedProxy` 
 | I2B-LOG-003 | The 8.3 short name of a protected file (`~<n>.CON` / `.CONFIG`, `.BAK`, `.OLD`, and page source: `.ASP` for `.aspx`, `.ASA`, `.ASC`, `.MAS`, `.CS`, `.VB`), without a paired 206 | Medium / Moderate | Staging on its own: recon or an attempt; 8.3 scanners also send it. Page source and backups are on the researchers' list of what leaks; that they are staged by short name is an inference | EQ, KS, EL |
 | I2B-LOG-003 | Any other staging request (other short names, real-name config or backup requests) without a paired 206 | Info | Scanners | EQ |
 | I2B-LOG-004 | A suspicious HTTP.sys range response without a paired staging request, one row per client and site, **listing each condition seen**: (a) replies with `sc-win32-status` 998, status 206 or 200; (b) a 206 whose `sc-bytes` exceeds what the file and its logged ranges can give, plus 4 KB and 256 bytes per part; (c) four or more 206 for one static file of 4 KB to 256 KB within 60 s | Medium; confidence Low for one condition, Moderate for two or more | (a) The over-read side of Elastic's rule (one vendor); one community lab logged malformed range replies as 200. (b) The extra part of the reply is as long as the whole file (EQ); needs `sc-bytes`; skipped when the file was written after the request. (c) The tools sweep several ranges over one cached "vehicle" file; browsers rarely ask for parts of small files | EL, EQ; soufianetahiri lab notes; shamo0 scanner README |
-| I2B-LOG-005 | A logged `Range` value `bytes=<a>-,<b>-` with `a > b > 0` (exactly two open-ended ranges) | High / High; Medium / Moderate when every such request was `HTTP/1.x` | The trigger shape; needs a custom IIS log field for the `Range` request header. An attempt: exposure scanners send it too. The answers (status, Win32 status) are listed | EL, EQ, LU |
+| I2B-LOG-005 | A logged `Range` value `bytes=<a>-,<b>-` with `a > b > 0` (exactly two open-ended ranges) | High / High; Medium / Moderate when every such request was `HTTP/1.x` | The trigger shape; needs a custom IIS log field for the `Range` request header. An attempt: exposure scanners send it too. The answers (status, Win32 status) are listed, and the distinct second offsets when there are several: the tools sweep them over one file (Elastic shows 256, 512, 1024 and 2048 on one `vehicle.png`) | EL, EQ, LU |
+| I2B-LOG-006 | No pair in order, but a 206 logged at most 2 s **before** a staging request that can have cached the file, same client and site | Medium; confidence Moderate with evidence on the reply, else Low | IIS writes a line when the request completes and HTTP/2 runs requests side by side, so the log order can flip. Elastic pairs within 30 s either way; the script allows only 2 s because a reply long before the staging request is not the attack order | EL |
 
 Notes:
 
 - The Elastic rule correlates within ±30 s, the BLuef0x27 kit within 30 s, ionsec and PenTestIT within 5 minutes,
-  HoneyLabs within about 10 minutes. The script splits the pair into 30 s (I2B-LOG-001) and 10 minutes
+  HoneyLabs within about 10 minutes. Elastic also counts a 404 logged after the 206. The script splits the pair
+  into 30 s (I2B-LOG-001) and 10 minutes
   (I2B-LOG-002). A 206 is never confirmation on its own.
 - IIS logs the request when it completes, in UTC. The researchers' lab chain took about one second (36 requests
   in 0.3 s for the DNN key, 39 requests for code execution; 45 requests for a full `web.config`).
@@ -69,8 +71,9 @@ Notes:
 
 | Pattern | Context | Source |
 |---|---|---|
-| `Range: bytes=<size>-,<n>-` over HTTP/2 or HTTP/3 to a static file | The trigger | EQ, EL, LU; ionsec Suricata sid 1006701 / 1006702 |
-| A multipart 206 whose part reads `Content-Range: bytes N-(N-2)/size` (end below start), or `bytes 0-18446744073709551614/` | The leaking reply; only visible where TLS is terminated | EQ, KS, TA (Snort 3 SID 1:301788, server to client); Zeek package initconf/iis2bleed (`HTTP_non_positive_content_range`) |
+| `Range: bytes=<size>-,<n>-` over HTTP/2 or HTTP/3 to a static file | The trigger | EQ, EL, LU; ionsec Suricata sid 1006701 / 1006702; PenTestIT Suricata 9145706 (HTTP/2 Range with an open-ended later range) |
+| A request for an 8.3 short name ending in `.CON` | A staging request | PenTestIT Suricata 9145705 (also as Sigma) |
+| A multipart 206 whose part reads `Content-Range: bytes N-(N-2)/size` (end below start), or `bytes 0-18446744073709551614/` | The leaking reply; only visible where TLS is terminated | EQ, KS, TA (Snort 3 SID 1:301788, server to client); PenTestIT Suricata 9145707 (Lua: a part whose end is below its start or past the file size); Zeek package initconf/iis2bleed (`HTTP_non_positive_content_range`) |
 | Two `GET` of one static file, two `GET /WEB~1.CON` (404), then one ranged `GET` over HTTP/2, then a `POST` to an `.aspx` page | The researchers' primed chain | EQ, LU |
 
 ## Event logs and dumps
@@ -162,7 +165,8 @@ IIS2Bleed, and this repository does not keep a speculative list.
 | I2B-LOG-002 | IIS log: staging request then range reply | Pair within 10 minutes |
 | I2B-LOG-003 | IIS log: 8.3 short name ..., 8.3 short-name or config requests | Staging without a paired reply |
 | I2B-LOG-004 | IIS log: suspicious HTTP.sys range response | Conditions listed, no paired staging |
-| I2B-LOG-005 | IIS log: Range header with the IIS2Bleed trigger shape | The trigger |
+| I2B-LOG-005 | IIS log: Range header with the IIS2Bleed trigger shape | The trigger, with the swept offsets |
+| I2B-LOG-006 | IIS log: range reply logged just before a staging request | A pair logged out of order, at most 2 s |
 | I2B-CRASH-001 | Unexpected restart: bugcheck 0x3B / 0x12E | Event 1001 |
 | I2B-CRASH-002 | Crash dump: bugcheck 0x3B / 0x12E | Dump header |
 | I2B-VS-001 | ViewState payload with code-execution markers (1316) | Gadget type or embedded assembly |

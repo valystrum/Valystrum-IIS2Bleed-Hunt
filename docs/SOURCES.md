@@ -7,7 +7,9 @@ was fetched and compared with the script.
 **Last verified: 2026-12-11** (version 1.0.1; MSRC revision 1 of CVE-2026-145705 and revision 2 of
 CVE-2026-105519, the CISA KEV feed released 2026-12-11 20:18 UTC). Version 1.1.0 (2026-12-12) added no vendor
 sources; its two new references, Microsoft's IIS custom log fields page and RFC 9110, were fetched on
-2026-12-12. The situation changes quickly. Check the
+2026-12-12. Rechecked on 2026-12-12 for version 1.1.2: MSRC still revision 1 ("Exploited: No"), the CISA KEV
+feed 2026.12.11 still without CVE-2026-145705, and no vendor IPs, domains, hashes or user agents. The situation
+changes quickly. Check the
 pages below for newer guidance, and see [CONTRIBUTING.md](../CONTRIBUTING.md) to add it.
 
 ## Trust rules
@@ -54,6 +56,8 @@ weaponized together with Daniele Farronato (HWG Sababa) and Alessio Dalla Piazza
 | [PenTestIT patch diff](https://pentestit.com/iis2bleed-cve-2026-145705-http-sys-patch-diff/) (2026-12-10, updated 2026-12-11) | Confirms the fix (the range count is read again after the adjust call); bugchecks 0x3B / 0x12E; the 5-minute Sigma window; the feature-flag note and the tool user agents (both under "Not used") |
 | [Cisco Talos](https://blog.talosintelligence.com/cve-2026-142748-nemesiis-exploitation/) (2026-12-09, updated 2026-12-10) and [Snort 3 SID 1:301788](https://snort.org/rule_docs/1-301788) | "Talos has not observed in-the-wild exploitation of this vulnerability yet"; short-name 404 then 206; repeated 0x3B bugchecks; the network rule for a multipart reply whose `Content-Range` ends below its start (IOCS.md, network) |
 | [Lupovis](https://www.lupovis.io/blog/iis2bleed-cve-2026-145705-audit-check-or-attack) (2026-12-10) | The audit check and the primed exploit sequence, including the POST to an `.aspx` page with a forged `__VIEWSTATE`; the HTTP/1.1 two-range lookalike `bytes=0-64,1000000000-1000000064` is not IIS2Bleed and a rule on any comma in `Range` gives false positives; log the `Range` header and the protocol version |
+| [CERT-EU advisory 2026-024](https://cert.europa.eu/publications/security-advisories/2026-024/) (2026-12-09, v1.1 2026-12-10) | The short-name 404 then 206 pairing, "short-name 404s alone are common from scanners"; disabling HTTP/2 and HTTP/3 as the only measure that stops both the over-read and the crash; no in-the-wild exploitation of this CVE |
+| [Threadlinqs TL-2026-7757](https://intel.threadlinqs.com/threat/TL-2026-7757) (2026-12-09) | Its free rule pairs a 404 on `~[0-9]` with a later 206 per client and site (SPL, KQL, Sigma), the same as I2B-LOG-001 / 002. Its 15 IOCs and other rules are behind an account and were not used |
 | [Previdian](https://blog.previdian.com/iis2bleed-cve-2026-145705-what-we-know-so-far/) (2026-12-09, updated 2026-12-11) and its [CVE page](https://previdian.com/CVE-2026-145705) | Honeypot probing from 2026-12-10: 61 observations from seven addresses, with Range headers on favicons and images; "These observations do not establish successful memory disclosure"; no addresses, user agents or Range values published (the CVE page shows other totals and keeps the values behind a paid tier). Context only |
 | [Indusface](https://www.indusface.com/blog/cve-2026-145705-iis2bleed-microsoft-iis-memory-leak/) (2026-12-09 to 2026-12-11) | More than 21,000 requests for `web.config` and other configuration files on 2026-12-09 (config requests in general, not shown to be IIS2Bleed); its WAF rules block multi-range requests, encoded short names and backup config copies. Context: why short-name probes alone stay Medium or Info |
 | [Orca](https://orca.security/resources/blog/iis2bleed-windows-http-sys-flaw-chains-memory-leak-into-unauthenticated-rce-on-iis-servers/), [CSA](https://labs.cloudsecurityalliance.org/research/csa-research-note-nemesiis-iis2bleed-aspnet-rce-20261209-csa/), [Stingrai](https://www.stingrai.io/blog/iis2bleed-cve-2026-145705-http-sys-check-fix), [Security Affairs](https://securityaffairs.com/205069/hacking/iis2bleed-how-an-http-2-crash-in-windows-became-remote-code-execution-on-iis.html), [SOC Prime](https://socprime.com/blog/cve-2026-145705-iis2bleed-vulnerability-enables-information-disclosure-and-remote-code-execution-on-microsoft-iis-servers/) | Cross-checks of the preconditions, the workaround and the exploitation status; `machineKey` via `configSource` (Stingrai); the `cs-version` field is off by default (Stingrai); search for processes spawned by `w3wp.exe` (CSA) |
@@ -107,7 +111,7 @@ Read at README or rule level, or through defensive summaries of the code; nothin
 | Public PoC | Kudelski, Orca, CSA (2026-12-09): none; the researchers' exploit is private. Truesec, PenTestIT, HoneyLabs: third-party PoCs from 2026-12-08 leak `web.config` and keys. HoneyLabs says two 2026-12-11 exploits reach code execution (not verified). | Treats the leak as public |
 | Exploitation in the wild | Microsoft, Talos, HoneyLabs, Blumira: not seen (Blumira's title says otherwise; the activity was NemesIIS). Previdian: probing on honeypots from 2026-12-10, no successful leak shown; its CVE page labels the CVE exploited. | No compromise claims from exposure; log patterns are exploitation attempts |
 | Memory read | Orca: "adjacent kernel memory". Equixly, iis2bleed.com: the user-mode file cache in w3wp.exe. Microsoft: "heap memory from a privileged process". | Follows the researchers |
-| Correlation window | Elastic ±30 s, BLuef0x27 30 s (KQL) or 10 minutes (Splunk), ionsec and PenTestIT 5 minutes, HoneyLabs about 10 minutes | Two rules, reply after the staging request, same client and site: I2B-LOG-001 within 30 s (High), I2B-LOG-002 within 10 minutes (High only with evidence on the reply). Confidence High only within 30 s and with evidence on the reply beyond its status |
+| Correlation window | Elastic ±30 s (a 404 before or after each 206), BLuef0x27 30 s (KQL) or 10 minutes (Splunk), ionsec and PenTestIT 5 minutes, HoneyLabs about 10 minutes | Two rules, reply after the staging request, same client and site: I2B-LOG-001 within 30 s (High), I2B-LOG-002 within 10 minutes (High only with evidence on the reply). Confidence High only within 30 s and with evidence on the reply beyond its status. A reply logged at most 2 s before the staging request (log order flipped by completion time) is I2B-LOG-006, Medium |
 | Client identity behind a proxy | Elastic and the community kits correlate on the logged client address. None documents how to treat `X-Forwarded-For`. | `c-ip` is kept; the header is read only from a proxy listed in `-TrustedProxy` (right to left). A shared private `c-ip` lowers the confidence instead of being trusted |
 | Same site | No source pairs requests across sites; the researchers' chain runs against one site. HTTP.sys keeps one cache for all sites. | Pairs only within one site; each half is still reported alone |
 | HTTP/1.x replies | Microsoft and the researchers: the over-read is in the HTTP/2 and HTTP/3 code. Lupovis' scanner lookalike is HTTP/1.1. | A reply logged as `HTTP/1.x` lowers a pair to Medium / Low and a trigger `Range` to Medium |
@@ -135,6 +139,13 @@ Read at README or rule level, or through defensive summaries of the code; nothin
   before the attack. Not checked.
 - **Application 1309, ETW `Microsoft-Windows-HttpService`:** no source ties them to IIS2Bleed.
 - **Honeypot source addresses:** Previdian and HoneyLabs published none; Armis was only seen in a search summary.
+- **`/trace.axd` probing with ASP.NET event 3005** (Ben Young's blog, 2026-12-11, a NemesIIS compromise): called
+  "IIS2Bleed activity", but its 3005 sample carries the author's own NemesIIS fingerprint and its counts mix the
+  two bugs. Not used.
+- **The CERT-FR Unicode-quote regex** (`%E2%80%9C`, `%EF%BC%82`, `%E2%80%A8`): NemesIIS / CVE-2026-105519 traffic,
+  not IIS2Bleed. See Valystrum NemesIIS Hunt.
+- **GreyNoise tags for CVE-2026-145705:** search results say they were created on 2026-12-11; GreyNoise refused
+  every automated fetch (403), and an online IP list could not be used offline anyway.
 - **NemesIIS indicators shown next to IIS2Bleed** (Blumira, benyoung.blog, the benyoungnz IP list): they
   belong to CVE-2026-142748.
 - **Could not be read on 2026-12-11:** BleepingComputer and The Hacker News (HTTP 403), Cloudflare Radar (403),
