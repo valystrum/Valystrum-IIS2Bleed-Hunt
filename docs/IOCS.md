@@ -30,27 +30,36 @@ A **staging request** makes IIS cache a protected file before it refuses it: its
 404.5 (refused by a `~` deny rule). IIS answers 404.7 for a `.config` name whether or not the file exists, so a
 real-name request counts only when the file is on disk (when the script can resolve the path).
 
-| Pattern | Severity in the script | Context | Source |
-|---|---|---|---|
-| A staging request that can have cached the file, then a 206 to the same client, **after** it, within 10 minutes | High. Confidence High if the 206 has `sc-win32-status` 998, is larger than the file on disk, or comes within 30 s; Moderate otherwise. Medium with Low confidence when `c-ip` is a private address (a proxy?) and there is no such marker | The published leak sequence. A later POST to an `.aspx` page from the same client is listed with it: the forged-ViewState step is one unauthenticated POST (answered 302 in the researchers' DNN lab) | EQ, KS, EL, HL, BL, LU |
-| The 8.3 short name of a protected file (`~<n>.CON` / `.CONFIG`, `.BAK`, `.OLD`, and page source: `.ASP` for `.aspx`, `.ASA`, `.ASC`, `.MAS`, `.CS`, `.VB`), without a 206 | Medium | Staging on its own; 8.3 scanners also send it. Page source and backups are on the researchers' list of what leaks; that they are staged by short name is an inference | EQ, KS, EL |
-| Any other staging request (other short names, real-name config or backup requests) without a 206 | Info | Scanners | EQ |
-| A reply with `sc-win32-status` 998 (ERROR_NOACCESS), without a correlated staging request | Medium | The over-read side of Elastic's rule (one vendor). Status 206, or 200: one community lab logged malformed range replies as 200 | EL; soufianetahiri lab notes |
-| A 206 whose `sc-bytes` exceeds the size of the file on disk by more than 4 KB | Medium | The extra part of the reply is as long as the whole file (EQ); the HoneyLabs lab notes list "response body larger than the requested file". Needs `sc-bytes` | EQ; soufianetahiri lab notes |
-| Four or more 206 responses for one static file of 4 KB to 256 KB (images, icons, CSS, JS, text) from one client within 60 s, without a staging request | Medium (Low confidence) | The tools sweep several ranges over one cached "vehicle" file (seven over-reads in the researchers' DNN case); browsers rarely ask for parts of small files | EQ; shamo0 scanner README |
-| A logged `Range` value `bytes=<a>-,<b>-` with `a > b > 0` | High | The trigger shape; needs a custom IIS log field for the `Range` request header. An attempt: exposure scanners send it too | EL, EQ, LU |
+Requests are paired per client **and site** (`s-sitename`, else the `W3SVC<id>` log folder). The client is the
+logged `c-ip`; `X-Forwarded-For` is used only when `c-ip` is in `-TrustedProxy` (see the notes).
+
+| Rule | Pattern | Severity / confidence in the script | Context | Source |
+|---|---|---|---|---|
+| I2B-LOG-001 | A staging request that can have cached the file, then a 206 to the same client on the same site, **after** it, within 30 s | High. Confidence High only with evidence on the reply beyond its status: `sc-win32-status` 998, more bytes than the file and its logged ranges can hold, or a trigger-shaped `Range`; Moderate otherwise | The published leak sequence. A later POST to an `.aspx` page from the same client is listed with it: the forged-ViewState step is one unauthenticated POST (answered 302 in the researchers' DNN lab) | EQ, KS, EL, HL, BL, LU |
+| I2B-LOG-002 | The same pair 31 s to 10 minutes apart | High / Moderate with evidence on the reply; Medium / Low without: never High on an address and a status alone | The longer windows other hunts use | EQ, KS, EL, HL |
+| | For both: an uncertain client identity (a private `c-ip` that is not a trusted proxy, or an unusable forwarded chain) | Medium / Low, or High / Moderate with reply evidence | Several clients may share that address | |
+| | For both: a reply logged as `HTTP/1.x` in `cs-version` | Medium / Low | The over-read needs HTTP/2 or HTTP/3 | MS, EQ |
+| I2B-LOG-003 | The 8.3 short name of a protected file (`~<n>.CON` / `.CONFIG`, `.BAK`, `.OLD`, and page source: `.ASP` for `.aspx`, `.ASA`, `.ASC`, `.MAS`, `.CS`, `.VB`), without a paired 206 | Medium / Moderate | Staging on its own: recon or an attempt; 8.3 scanners also send it. Page source and backups are on the researchers' list of what leaks; that they are staged by short name is an inference | EQ, KS, EL |
+| I2B-LOG-003 | Any other staging request (other short names, real-name config or backup requests) without a paired 206 | Info | Scanners | EQ |
+| I2B-LOG-004 | A suspicious HTTP.sys range response without a paired staging request, one row per client and site, **listing each condition seen**: (a) replies with `sc-win32-status` 998, status 206 or 200; (b) a 206 whose `sc-bytes` exceeds what the file and its logged ranges can give, plus 4 KB and 256 bytes per part; (c) four or more 206 for one static file of 4 KB to 256 KB within 60 s | Medium; confidence Low for one condition, Moderate for two or more | (a) The over-read side of Elastic's rule (one vendor); one community lab logged malformed range replies as 200. (b) The extra part of the reply is as long as the whole file (EQ); needs `sc-bytes`; skipped when the file was written after the request. (c) The tools sweep several ranges over one cached "vehicle" file; browsers rarely ask for parts of small files | EL, EQ; soufianetahiri lab notes; shamo0 scanner README |
+| I2B-LOG-005 | A logged `Range` value `bytes=<a>-,<b>-` with `a > b > 0` (exactly two open-ended ranges) | High / High; Medium / Moderate when every such request was `HTTP/1.x` | The trigger shape; needs a custom IIS log field for the `Range` request header. An attempt: exposure scanners send it too. The answers (status, Win32 status) are listed | EL, EQ, LU |
 
 Notes:
 
 - The Elastic rule correlates within ±30 s, the BLuef0x27 kit within 30 s, ionsec and PenTestIT within 5 minutes,
-  HoneyLabs within about 10 minutes. The script uses 10 minutes and lowers the confidence beyond 30 s.
+  HoneyLabs within about 10 minutes. The script splits the pair into 30 s (I2B-LOG-001) and 10 minutes
+  (I2B-LOG-002). A 206 is never confirmation on its own.
 - IIS logs the request when it completes, in UTC. The researchers' lab chain took about one second (36 requests
   in 0.3 s for the DNN key, 39 requests for code execution; 45 requests for a full `web.config`).
 - `web.config` by its real name is a hidden segment (404.8) and is not a staging request: that is why the
   published route uses the 8.3 name.
-- Behind a reverse proxy every client shares the proxy's `c-ip`. Log `X-Forwarded-For` as a custom field: the
-  script then uses its last address (the one the proxy added), but only when `c-ip` is private (from a public `c-ip` the header is the
-  client's own claim).
+- `Range` values are parsed strictly (RFC 9110 byte ranges, at most 64 parts and 512 characters, numbers of at
+  most 18 digits); anything else is ignored, never flagged.
+- Behind a reverse proxy every client shares the proxy's `c-ip`. Log `X-Forwarded-For` as a custom field and pass
+  your proxies with `-TrustedProxy`: for a request from one of them the script walks the header from the right,
+  skips further trusted hops, and takes the first other address as the client. Entries further left are the
+  client's own claim. A malformed entry makes the identity uncertain. From a public `c-ip`, or a private one that
+  is not listed, the header is not used. A private address is never trusted automatically.
 - Lupovis sees a two-range lookalike from scanners, `bytes=0-64,1000000000-1000000064` over HTTP/1.1. It is not
   the trigger shape and the script does not flag it.
 - Public tool user agents (`iis2bleed-poc/1.0`, `iis2bleed-audit/2.0`, `python-httpx`) are not checked: the only
@@ -66,29 +75,40 @@ Notes:
 
 ## Event logs and dumps
 
-| Event | Severity in the script | Context | Source |
-|---|---|---|---|
-| System 1001 (WER-SystemErrorReporting) with bugcheck 0x3B or 0x12E | Medium | A response part of 2 KB or less that reaches uncommitted memory crashes the server (0x3B SYSTEM_SERVICE_EXCEPTION); fragment-cache applications crash with 0x12E INVALID_MDL_RANGE. Larger parts leak without a crash. Both codes have unrelated causes | EQ, HL, PT, TA |
-| A kernel dump (`MEMORY.DMP`, minidumps) written in the window with bugcheck 0x3B or 0x12E in its header | Medium | The same crash, still visible after the System log rolled over | EQ; header layout as read by the benyoungnz YARA rule |
-| Application 1316 (WebEventCode 4009) whose logged `PersistedState` decodes to a gadget type (`TextFormattingRunProperties`, `ActivitySurrogateSelector`) or an embedded assembly | High | A deserialization payload; with "failed integrity check" it was refused, so it is an attempt. Command words alone (`cmd /c`, `powershell`) stay Medium: page text in unencrypted ViewState can hold them. An encrypted ViewState shows none of this until it is decrypted with the key | HU, MA, U42, KS, zeroed.tech |
-| Application 1316 with "Reason: Viewstate was invalid" (detail 50204) | Medium | Mandiant: the key matched and the payload was deserialized. Elastic also saw it with an old key; web farms with mismatched keys log it too | MA, EL, MD |
-| Application 1316 with "failed integrity check" (detail 50203) | Info | ViewState signed with a different key: stale pages, a web-farm key mismatch, or a guessed public key. Not what a payload signed with the leaked key gives | MA, MD |
-| Security 4688 / Sysmon 1 with parent `w3wp.exe` | High for shells and discovery tools (`cmd`, `powershell`, `whoami`, `icacls` and others), else Medium | Code run through forged ViewState starts as a child of `w3wp.exe` | EQ, KS, EL, BL, MA |
+| Event | Rule | Severity in the script | Context | Source |
+|---|---|---|---|---|
+| System 1001 (WER-SystemErrorReporting) with bugcheck 0x3B or 0x12E | I2B-CRASH-001 | Medium | A response part of 2 KB or less that reaches uncommitted memory crashes the server (0x3B SYSTEM_SERVICE_EXCEPTION); fragment-cache applications crash with 0x12E INVALID_MDL_RANGE. Larger parts leak without a crash. Both codes have unrelated causes | EQ, HL, PT, TA |
+| A kernel dump (`MEMORY.DMP`, minidumps) written in the window with bugcheck 0x3B or 0x12E in its header | I2B-CRASH-002 | Medium | The same crash, still visible after the System log rolled over | EQ; header layout as read by the benyoungnz YARA rule |
+| Application 1316 (WebEventCode 4009) whose logged `PersistedState` decodes to a gadget type (`TextFormattingRunProperties`, `ActivitySurrogateSelector`) or an embedded assembly | I2B-VS-001 | High | A deserialization payload; with "failed integrity check" it was refused, so it is an attempt. Command words alone (`cmd /c`, `powershell`) stay Medium: page text in unencrypted ViewState can hold them. An encrypted ViewState shows none of this until it is decrypted with the key | HU, MA, U42, KS, zeroed.tech |
+| Application 1316 with "Reason: Viewstate was invalid" (detail 50204) | I2B-VS-002 | Medium | Mandiant: the key matched and the payload was deserialized. Elastic also saw it with an old key; web farms with mismatched keys log it too | MA, EL, MD |
+| Application 1316 with "failed integrity check" (detail 50203) | I2B-VS-003 | Info | ViewState signed with a different key: stale pages, a web-farm key mismatch, or a guessed public key. Not what a payload signed with the leaked key gives | MA, MD |
+| Security 4688 / Sysmon 1 with parent `w3wp.exe` | I2B-PROC-001, 002 (003 for running children) | High for shells and discovery tools (`cmd`, `powershell`, `whoami`, `icacls` and others), else Medium | Code run through forged ViewState starts as a child of `w3wp.exe` | EQ, KS, EL, BL, MA |
 
 A forged forms-authentication cookie made with a leaked validation key leaves an ordinary 200 in the IIS log and
 no event 1316 or process (EL lab). The script cannot see that use of the key.
 
 ## Host: preconditions and secrets
 
-| Item | What the script reports | Source |
+| Item | Rule | What the script reports | Source |
+|---|---|---|---|
+| Windows revision below the fixed revision | I2B-PATCH-001 | Exposure (High) | MS |
+| Build with no MSRC row (Server 2016, Windows 11 23H2, older client releases) | I2B-PATCH-001 | Exposure (Medium) | MS, TS |
+| A pending restart | I2B-PATCH-002 | Medium below the fix, Info at or above it | KS |
+| `EnableHttp2Tls`, `EnableHttp2Cleartext`, `EnableHttp3` not all `DWORD 0` on a server without the fix | I2B-EXP-001 | Exposure (Medium). A string value `"0"` is not counted as off | EQ, KS |
+| HTTPS binding `sslFlags` 4 (DisableHTTP2) / 16 (DisableQUIC) | I2B-EXP-003 | Info: covers only those bindings; "mixed" when some bindings opted out and others did not | MD, KS |
+| `web.config` with an explicit `machineKey` (hex `validationKey` / `decryptionKey`, also via `configSource`), a password in a connection string or `appSettings` value, or an `appSettings` value named like a secret, key or token | I2B-KEY-001 to 003 | One conclusion per file (below). Exposure (Medium) for `PotentiallyLeakable` and `RouteNotEstablished`; Info with rotation advice for `NoPublishedRouteDetected` | EQ, KS |
+| A split `.config` file or a backup (`.bak`, `.old`, `.orig`) under a web root that holds such a secret, up to 256 KB | I2B-KEY-001 to 003 | Reachable by its real name; neither a `~` rule nor `runAllManagedModulesForAllRequests` closes that | EQ |
+| The same explicit `machineKey` in several files | I2B-KEY-004 | Info: one leak exposes all of them; rotate everywhere at once. Compared through an in-memory SHA-256, never written | |
+| An explicit `machineKey` in the .NET framework `machine.config` / root `web.config` | I2B-KEY-003 | Info: no published URL reaches it, but every site without its own key inherits it | MD |
+| Auto-generated keys (no explicit `machineKey`) | | Not leakable this way: stored outside `web.config` | EQ, KS |
+
+Key conclusions. None of them says a key was taken; a key that exists is not a key that leaked.
+
+| Conclusion | Rule | When |
 |---|---|---|
-| Windows revision below the fixed revision | Exposure (High) | MS |
-| Build with no MSRC row (Server 2016, Windows 11 23H2, older client releases) | Exposure (Medium) | MS, TS |
-| `EnableHttp2Tls`, `EnableHttp2Cleartext`, `EnableHttp3` not all `DWORD 0` on a server without the fix | Exposure (Medium). A string value `"0"` is not counted as off | EQ, KS |
-| HTTPS binding `sslFlags` 4 (DisableHTTP2) / 16 (DisableQUIC) | Info: covers only those bindings | MD, KS |
-| `web.config` with an explicit `machineKey` (hex `validationKey` / `decryptionKey`, also via `configSource`) or a password in a connection string or `appSettings` value, with an 8.3 short name, without `runAllManagedModulesForAllRequests="true"` or a `~` deny rule | Exposure (Medium) on a server without the fix; Info with rotation advice otherwise | EQ, KS |
-| A split `.config` file or a backup (`.bak`, `.old`, `.orig`) under a web root that holds such a secret, up to 256 KB | Exposure (Medium) on a server without the fix: reachable by its real name, and neither a `~` rule nor `runAllManagedModulesForAllRequests` closes that; Info otherwise | EQ |
-| Auto-generated keys (no explicit `machineKey`) | Not leakable this way: stored outside `web.config` | EQ, KS |
+| `PotentiallyLeakable` | I2B-KEY-001 | A published route reaches the file (8.3 alias of `web.config` with nothing closing it; a split config or backup by its real name), the file is at most 256 KB, and the server lacks the fix with HTTP/2 or HTTP/3 not off |
+| `RouteNotEstablished` | I2B-KEY-002 | The same, but the 8.3 name could not be read, so the route cannot be decided |
+| `NoPublishedRouteDetected` | I2B-KEY-003 | No 8.3 alias, a `~` rule or `runAllManagedModulesForAllRequests`, over 256 KB, the fix installed, HTTP/2 and HTTP/3 off, a build that predates HTTP/2, or an inherited framework config |
 
 ## Fixed versions (December 8, 2026)
 
@@ -119,3 +139,61 @@ Set these `REG_DWORD` values to `0` under `HKLM\SYSTEM\CurrentControlSet\Service
 that stops both the over-read and the crash". It breaks gRPC and other HTTP/2-only clients. Denying `~` in
 request filtering or stripping 8.3 names closes only the `web.config` route, not split configs or backups
 requested by their real name.
+
+## Rule IDs
+
+Every row in the CSV carries one of these in `RuleId`. They are stable: filter on them rather than on the
+`Check` text. No rule is a campaign indicator: no vendor has published IPs, domains, user agents or hashes for
+IIS2Bleed, and this repository does not keep a speculative list.
+
+| Rule | Check | Meaning |
+|---|---|---|
+| I2B-PATCH-001 | Patch | Build and revision against the MSRC fix |
+| I2B-PATCH-002 | Patch | Pending restart |
+| I2B-EXP-001 | HTTP/2 or HTTP/3 enabled | Whether the over-read is reachable |
+| I2B-EXP-002 | HTTP.sys protocol setting | The HTTP.sys values as found |
+| I2B-EXP-003 | IIS binding, IIS config | HTTPS bindings (mixed or not); `applicationHost.config` missing or unreadable |
+| I2B-KEY-001 | web.config / Config or backup leak route | `PotentiallyLeakable` |
+| I2B-KEY-002 | web.config / Config or backup leak route | `RouteNotEstablished` |
+| I2B-KEY-003 | web.config / Config or backup leak route, Inherited machineKey | `NoPublishedRouteDetected` |
+| I2B-KEY-004 | Shared machineKey | The same explicit key in several files |
+| I2B-KEY-005 | Web root scanned, web.config | Context: web roots and files checked, unreadable files |
+| I2B-LOG-001 | IIS log: staging request then range reply | Pair within 30 s |
+| I2B-LOG-002 | IIS log: staging request then range reply | Pair within 10 minutes |
+| I2B-LOG-003 | IIS log: 8.3 short name ..., 8.3 short-name or config requests | Staging without a paired reply |
+| I2B-LOG-004 | IIS log: suspicious HTTP.sys range response | Conditions listed, no paired staging |
+| I2B-LOG-005 | IIS log: Range header with the IIS2Bleed trigger shape | The trigger |
+| I2B-CRASH-001 | Unexpected restart: bugcheck 0x3B / 0x12E | Event 1001 |
+| I2B-CRASH-002 | Crash dump: bugcheck 0x3B / 0x12E | Dump header |
+| I2B-VS-001 | ViewState payload with code-execution markers (1316) | Gadget type or embedded assembly |
+| I2B-VS-002 | ViewState verification failed (1316) | Other 1316 events |
+| I2B-VS-003 | ViewState verification failed (1316) | Integrity failures, counted |
+| I2B-PROC-001 | Process started by w3wp.exe (4688) | |
+| I2B-PROC-002 | Process started by w3wp.exe (Sysmon) | |
+| I2B-PROC-003 | Child of w3wp.exe (running) | |
+| I2B-PROC-004 | Process audit | Whether 4688 events exist |
+| I2B-FILE-001 | New/changed web file | A page, one row each |
+| I2B-FILE-002 | New/changed web file | Other code or config files, one row per folder |
+| I2B-CHAIN-001 | Chain: IIS2Bleed leak then use of a key | A paired leak (or a trigger-shaped `Range`, as an attempt) followed in time by a ViewState event, a `w3wp.exe` child or a new page. Confidence Moderate only when the ViewState came from the same client; time order is not proof of cause |
+| I2B-CHAIN-002 | Chain: post-exploitation without IIS2Bleed request evidence | Info: not attributed to IIS2Bleed; NemesIIS (CVE-2026-142748) leaves the same traces |
+| I2B-COV-001 | Telemetry coverage, IIS log coverage | W3C logs (core) |
+| I2B-COV-002 | Telemetry coverage | `c-ip` (core) |
+| I2B-COV-003 | Telemetry coverage | `cs-uri-stem` (core) |
+| I2B-COV-004 | Telemetry coverage | `sc-status` (core) |
+| I2B-COV-005 | Telemetry coverage | `sc-substatus` |
+| I2B-COV-006 | Telemetry coverage | `sc-win32-status` (core) |
+| I2B-COV-007 | Telemetry coverage | `sc-bytes` |
+| I2B-COV-008 | Telemetry coverage | `cs-version` |
+| I2B-COV-009 | Telemetry coverage | `Range` request header (custom field) |
+| I2B-COV-010 | Telemetry coverage, Trusted proxies | Trusted forwarded identity (`X-Forwarded-For` with `-TrustedProxy`) |
+| I2B-COV-011 | Telemetry coverage | Security 4688 (core) |
+| I2B-COV-012 | Telemetry coverage | Sysmon |
+| I2B-COV-013 | Telemetry coverage | Application log (event 1316) |
+| I2B-COV-014 | Telemetry coverage | System log and crash dumps |
+| I2B-COV-015 | Logs scanned, IIS log coverage | Log files found; files that could not be opened |
+| I2B-COV-016 | IIS log coverage | More candidate lines than the script analyses |
+| I2B-COV-017 | IIS log coverage | More staging clients than the script pairs |
+
+A missing core source (marked core) is a coverage gap: with no indicator it sets exit code 3, and the summary says
+the hunt could not reliably establish whether exploitation occurred. A missing optional source is listed but is
+never a negative finding.

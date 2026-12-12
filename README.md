@@ -54,10 +54,11 @@ rotate explicit machine keys and connection-string passwords on any server that 
 |---|---|---|
 | 1 | Patch status | Windows revision (UBR) against Microsoft's fixed revision for the build, builds with no fix listed, pending restart |
 | 2 | Attack surface | `EnableHttp2Tls`, `EnableHttp2Cleartext`, `EnableHttp3`, `EnableAltSvc` in HTTP.sys; HTTPS bindings and their `DisableHTTP2` / `DisableQUIC` flags |
-| 3 | What can leak | Every `web.config`, split `.config` file and backup (`.bak`, `.old`, `.orig`) under the IIS sites: explicit `machineKey` (also through `configSource`), connection strings or `appSettings` values with a password, and whether a route reaches it: the 8.3 short name of `web.config` (closed by `runAllManagedModulesForAllRequests` or a `~` deny rule), the real name of the others, the 256 KB cache limit |
-| 4 | IIS logs | A staging request (protected short name answered 404, or a split config / backup answered 404.7 / 404.3) followed by a 206 to the same client, with any POST to an `.aspx` page after it; short-name probes; replies with Win32 status 998; 206 responses larger than the file on disk; bursts of 206 responses for one small static file; a logged `Range` header with the trigger shape |
+| 3 | What can leak | Every `web.config`, split `.config` file and backup (`.bak`, `.old`, `.orig`) under the IIS sites: explicit `machineKey` (also through `configSource`), connection strings or `appSettings` values with a password, and whether a route reaches it: the 8.3 short name of `web.config` (closed by `runAllManagedModulesForAllRequests` or a `~` deny rule), the real name of the others, the 256 KB cache limit. Each file gets one conclusion: `PotentiallyLeakable`, `RouteNotEstablished` or `NoPublishedRouteDetected`. Also: `appSettings` values named like a secret, keys inherited from the .NET framework config, the same key in several files, mixed HTTPS bindings |
+| 4 | IIS logs | A staging request (protected short name answered 404, or a split config / backup answered 404.7 / 404.3) followed by a 206 to the same client **on the same site**: within 30 s (I2B-LOG-001) or within 10 minutes (I2B-LOG-002), with any POST to an `.aspx` page after it; short-name probes (I2B-LOG-003); suspicious range responses with each condition listed: Win32 status 998, more bytes than the file and its ranges can hold, bursts of 206 for one small static file (I2B-LOG-004); a logged `Range` header with the trigger shape (I2B-LOG-005) |
 | 5 | Crashes | System event 1001 and kernel dumps with bugcheck 0x3B or 0x12E (the HTTP.sys crash path) |
 | 6 | Use of a leaked key | ViewState events (1316): payloads that decode to a gadget type or an embedded assembly (High), command words and the failure reason (Medium); processes started by `w3wp.exe` (4688, Sysmon, running); new or changed pages, and other changed code or config files per folder |
+| 7 | Chain and coverage | Ties step 4 to step 6 by time: leak, then a ViewState event, a `w3wp.exe` child or a new page (I2B-CHAIN-001); post-exploitation traces without request evidence are not attributed to IIS2Bleed (I2B-CHAIN-002). Lists which telemetry was available (I2B-COV-001 to 014) |
 
 The detection patterns are in [docs/IOCS.md](docs/IOCS.md). **Where every check comes from, how it was
 checked, and where the sources disagree is in [docs/SOURCES.md](docs/SOURCES.md).**
@@ -72,7 +73,13 @@ checked, and where the sources disagree is in [docs/SOURCES.md](docs/SOURCES.md)
 Optional, but it improves coverage if it was enabled **before** the attack: the IIS log fields
 `sc-substatus` and `sc-win32-status` (on by default), bytes sent `sc-bytes`, the protocol version field
 `cs-version`, custom IIS log fields for the `Range` request header and, behind a proxy or load balancer,
-`X-Forwarded-For`; process creation auditing (4688) or Sysmon.
+`X-Forwarded-For` (used only with `-TrustedProxy`); process creation auditing (4688) or Sysmon. The report
+lists which of these it had (Telemetry coverage rows). A missing source is a coverage gap, never a negative
+finding.
+
+To log the `Range` header (the script does not change IIS): in IIS Manager, select the site, open
+**Logging > Select Fields > Add Field**, and add a field named `Range` with source type **Request Header** and
+source `Range`. Do the same for `X-Forwarded-For` behind a proxy.
 
 ## Usage
 
@@ -86,6 +93,9 @@ Options:
 ```powershell
 # Hunt from an earlier date and write the report to C:\IR
 .\src\Valystrum-IIS2Bleed-Hunt.ps1 -Since '2026-11-01' -OutDir C:\IR
+
+# Behind your own load balancers: take the client from X-Forwarded-For only for requests from them
+.\src\Valystrum-IIS2Bleed-Hunt.ps1 -TrustedProxy 10.0.0.9, 10.0.1.0/28
 ```
 
 | Parameter | Default | Meaning |
@@ -93,6 +103,7 @@ Options:
 | `-Since` | `2026-11-21` | Start of the hunt window: the day the bug was first reported to Microsoft. Five researchers found it independently, so a quiet leak before the December 8 fix cannot be ruled out. |
 | `-OutDir` | current folder | Where the CSV report is written |
 | `-ExitCode` | off | Set the exit code for RMM tools (see below) |
+| `-TrustedProxy` | none | IP addresses or CIDR ranges of your own reverse proxies. Only for a request whose `c-ip` is one of them is the client read from `X-Forwarded-For`, walking the chain from the right and skipping further trusted hops. Without it the header is never used, and a private `c-ip` is reported as an uncertain client identity with lower confidence. A malformed entry or a `/0` range stops the run |
 
 To run it on several servers:
 
@@ -108,7 +119,10 @@ Findings are printed in colour and saved to
 `Severity, Check, Detail, Host, Tool, EvidenceType, Confidence, RuleId`, the same columns as Valystrum
 NemesIIS Hunt, so the two reports can be merged. `EvidenceType` separates exposure from an exploitation
 attempt from post-exploitation activity, and `Confidence` (Low/Moderate/High) rates the strength of the
-evidence, not the probability of compromise.
+evidence, not the probability of compromise. `RuleId` is a stable ID per rule (for example `I2B-LOG-001`),
+listed in [docs/IOCS.md](docs/IOCS.md#rule-ids): filter on it rather than on the `Check` text. A finding
+repeated with the same severity, check and detail is written once; control characters in log text become
+spaces.
 
 | Severity | Meaning | Action |
 |---|---|---|
@@ -119,11 +133,15 @@ evidence, not the probability of compromise.
 Patch and configuration findings (no fix, HTTP/2 or HTTP/3 on without the fix, a config or backup file whose
 secrets a route can reach) are counted as **Exposure** in the summary: they mean the server can be reached, not
 that it was attacked. The summary lists the explicit machine keys to rotate and the coverage gaps (not elevated,
-no IIS logs read, log files that could not be opened, logs not in W3C format, key log fields not logged, no 4688
-events).
+log files that could not be opened, and missing core telemetry: W3C logs, `c-ip`, `cs-uri-stem`, `sc-status`,
+`sc-win32-status`, 4688 events). With a core gap the summary says the hunt could not reliably establish whether
+exploitation occurred. A missing `Range`, `sc-bytes` or `cs-version` field is reported but does not set exit
+code 3.
 
 The report never contains secret values, only which kind of secret was found and where. Passwords in command
-lines (`-P`, `password=`, `net user`) are replaced by `<redacted>`.
+lines and log text (`-P`, `password=`, `net user`, `validationKey=`, `AccountKey=`, `ClientSecret`, API keys,
+bearer tokens) are replaced by `<redacted>`. To see the same `machineKey` in several files, the script compares
+a SHA-256 of the key values in memory; neither the key nor the hash is written.
 
 ### Exit codes for RMM tools
 
@@ -161,15 +179,22 @@ An indicator outranks exposure, and exposure outranks a coverage gap. Without `-
   ordinary 200 (Elastic lab). Event 1316 is written only when ASP.NET health monitoring sends it to the event
   log, and an encrypted ViewState payload shows no markers until it is decrypted with the key.
 - One lab reports malformed range replies logged as 200, not 206. The correlation follows the published
-  pattern (206); a 200 with Win32 status 998 is still reported as Medium.
+  pattern (206); a 200 with Win32 status 998 is still listed as a condition of I2B-LOG-004 (Medium).
+- A staging request and a range reply are paired only on the same site (`s-sitename`, else the `W3SVC<id>` log
+  folder). HTTP.sys has one cache for all sites, so a cross-site pair is possible in theory; it is not paired,
+  but each half is still reported on its own (I2B-LOG-003, 004).
+- Only W3C logs are read (per-site or central W3C with `s-sitename`). IIS, NCSA, binary (centralized binary)
+  and custom-format logs are reported as a coverage gap.
 - 8.3 enumeration scanners send short-name requests all the time. Alone they are Medium (a protected short
   name) or Info; only the 206 that follows makes them High. A short-name guess (Win32 status 2) or a request a
   `~` rule refused (404.5) cannot have cached the file and is never correlated.
-- Behind a reverse proxy or load balancer every client shares one `c-ip`. Without an `X-Forwarded-For` log
-  field, a match from a private `c-ip` is reported as Medium with Low confidence unless the reply carries a
-  marker (Win32 998, or larger than the file).
-- The "206 larger than the file" check compares with the file's size today, so a file changed since can
-  cause it.
+- Behind a reverse proxy or load balancer every client shares one `c-ip`. Without `-TrustedProxy` (and an
+  `X-Forwarded-For` log field), a pair from a private `c-ip` is reported as Medium with Low confidence, or High
+  with Moderate confidence when the reply carries evidence (Win32 998, more bytes than the file, a trigger
+  `Range`). A public `c-ip` is never replaced by the header.
+- The "larger than the file" check uses the file on disk today. A file written after the request is skipped.
+  When `Range` is logged, the expected body is computed from the ranges (so overlapping ranges do not count);
+  without it, overlapping ranges, compression or a module that rewrites the response can still cause it.
 - Fixed builds come from Microsoft's MSRC update guide. On Server 2025 and Windows 11 24H2 and later, the
   lower hotpatch revision is used as the threshold.
 - Patch-diff analysis (PenTestIT) says the fix is gated by a Windows feature flag, and that an override could
