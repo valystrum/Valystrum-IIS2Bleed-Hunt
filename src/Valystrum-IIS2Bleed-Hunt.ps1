@@ -49,7 +49,7 @@
 
 .NOTES
     Product:   Valystrum IIS2Bleed Hunt
-    Version:   1.0.1
+    Version:   1.1.0
     Copyright: (c) 2026 Valystrum and contributors
     License:   MIT (see LICENSE)
     Project:   valystrum-iis2bleed-hunt - contributions welcome, see CONTRIBUTING.md
@@ -789,7 +789,7 @@ function Get-EvtData($Evt) {
 # powershell.exe -File passes "a,b" as one string, so entries are also split on commas.
 $TrustedNets = @(foreach ($t in @($TrustedProxy | ForEach-Object { "$_" -split '[,\s]+' } | Where-Object { $_ })) { $n = ConvertTo-IpNet $t; if (-not $n) { throw "-TrustedProxy: '$t' is not an IP address or CIDR range (a /0 range is refused)." }; $n })
 
-Write-Host "Valystrum IIS2Bleed Hunt v1.0.1 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
+Write-Host "Valystrum IIS2Bleed Hunt v1.1.0 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
 Write-Host "IIS2Bleed (CVE-2026-145705) hunt on $env:COMPUTERNAME - window $($Since.ToString('yyyy-MM-dd')) to now" -ForegroundColor Cyan
 
 # ================================================================= 1. Patch status
