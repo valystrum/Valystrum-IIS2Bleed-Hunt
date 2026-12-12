@@ -11,7 +11,7 @@ body:
     id: version
     attributes:
       label: Script version
-      placeholder: "1.1.0"
+      placeholder: "As shown in the first line of the output (Valystrum IIS2Bleed Hunt vX.Y.Z)"
     validations:
       required: true
   - type: input

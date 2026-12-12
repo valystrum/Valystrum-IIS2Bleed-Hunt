@@ -11,8 +11,11 @@ sources; its two new references, Microsoft's IIS custom log fields page and RFC 
 feed 2026.12.11 still without CVE-2026-145705, and no vendor IPs, domains, hashes or user agents. Rechecked again
 on the afternoon of 2026-12-12 for version 1.2.0: the MSRC API still shows revision 1 ("Exploited: No") and the same
 22 affected-product rows and fixed builds; the KEV feed is unchanged (2026.12.11, released 20:18 UTC, 1826
-entries); none of the vendor pages below shows a revision after 2026-12-11, except Previdian's sensor chart. The
-situation changes quickly. Check the
+entries); none of the vendor pages below shows a revision after 2026-12-11, except Previdian's sensor chart.
+Rechecked on the evening of 2026-12-12 for version 1.3.0: the MSRC CVRF `2026-Dec` still has CVE-2026-145705 at
+revision 1.0 ("Exploited: No"), CISA's own SSVC assessment says Exploitation "none", and the new sources below
+(FortiGuard, Tenable, Qualys, Microsoft's file-cache documentation, another public PoC README) add no indicators.
+The situation changes quickly. Check the
 pages below for newer guidance, and see [CONTRIBUTING.md](../CONTRIBUTING.md) to add it.
 
 ## Trust rules
@@ -35,6 +38,7 @@ pages below for newer guidance, and see [CONTRIBUTING.md](../CONTRIBUTING.md) to
 | Microsoft MSRC: CVE-2026-145705, read through the update guide API (`api.msrc.microsoft.com/sug/v2.0`, vulnerability and affectedProduct) and the CVRF document `2026-Dec` (document revision 2366 of 2026-12-11) | Title "HTTP.sys Information Disclosure Vulnerability", CVSS 7.5 (`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N`), CWE-125, Important, **Exploited: No**, **Publicly disclosed: No**, "Exploitation Less Likely", revision 1 of 2026-12-08 (the only revision), the FAQ ("could view heap memory from a privileged process running on the server"), no mitigations or workarounds listed, the 22 affected-product rows with KB and fixed build, and the acknowledgements (including Pietro Foroni with HWG Sababa) |
 | Microsoft MSRC: CVE-2026-105519, same API (revision 2 of 2026-12-11) | The out-of-band KBs and fixed builds of December 10; their CVRF supersedence of the December 8 KBs; every OOB revision is 2 to 5 above the IIS2Bleed revision on the same build (a test keeps that true) |
 | [CISA KEV feed](https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json) (catalog 2026.12.11, released 2026-12-11 20:18 UTC, 1826 entries) | CVE-2026-145705 is **not** in the catalog. Context only |
+| [CISA vulnrichment record](https://github.com/cisagov/vulnrichment/blob/develop/2026/145xxx/CVE-2026-145705.json) (CISA ADP, SSVC 2.0.3, 2026-12-10 19:14 UTC) | CISA's own assessment: Exploitation "none", Automatable "yes", Technical Impact "partial". Context only |
 
 ## The researchers
 
@@ -69,7 +73,10 @@ weaponized together with Daniele Farronato (HWG Sababa) and Alessio Dalla Piazza
 | Splunk ESCU "IIS2Bleed Web Requests" (open pull request #4509 in splunk/security_content, not merged on 2026-12-12) | A `WEB~1.CON` 404 followed by a 206, or a 200 then a 500, from the same source and destination within 600 s. The 200-then-500 branch is not used: one unmerged rule |
 | [CIRCL TR-106](https://www.circl.lu/pub/tr-106/) (2026-12-09) | Fixed-build thresholds that match MSRC; "no independently verified" in-the-wild exploitation; a later superseding update counts as fixed; HTTPERR logs and bugchecks named as places to look (no `s-reason` value given) |
 | [Indusface](https://www.indusface.com/blog/cve-2026-145705-iis2bleed-microsoft-iis-memory-leak/) (2026-12-09 to 2026-12-11) | More than 21,000 requests for `web.config` and other configuration files on 2026-12-09 (config requests in general, not shown to be IIS2Bleed); its WAF rules block multi-range requests, encoded short names and backup config copies. Context: why short-name probes alone stay Medium or Info |
-| [Orca](https://orca.security/resources/blog/iis2bleed-windows-http-sys-flaw-chains-memory-leak-into-unauthenticated-rce-on-iis-servers/), [CSA](https://labs.cloudsecurityalliance.org/research/csa-research-note-nemesiis-iis2bleed-aspnet-rce-20261209-csa/), [Stingrai](https://www.stingrai.io/blog/iis2bleed-cve-2026-145705-http-sys-check-fix), [Security Affairs](https://securityaffairs.com/205069/hacking/iis2bleed-how-an-http-2-crash-in-windows-became-remote-code-execution-on-iis.html), [SOC Prime](https://socprime.com/blog/cve-2026-145705-iis2bleed-vulnerability-enables-information-disclosure-and-remote-code-execution-on-microsoft-iis-servers/) | Cross-checks of the preconditions, the workaround and the exploitation status; `machineKey` via `configSource` (Stingrai); the `cs-version` field is off by default (Stingrai); search for processes spawned by `w3wp.exe` (CSA) |
+| [FortiGuard threat signal 6691](https://fortiguard.fortinet.com/threat-signal-report/6691/nemesiis-iis2bleed-critical-iis-asp-net-rce-chain-in-microsoft-windows) (2026-12-09) | IPS signatures 63842 and 64189 "detect exploit attempts targeting CVE-2026-142748 and CVE-2026-145705" (network table in IOCS.md); "no independently verified in-the-wild exploitation". The signature pages themselves sit behind a bot check and were not read |
+| [Tenable CVE page and plugins](https://www.tenable.com/cve/CVE-2026-145705/plugins) (updated 2026-12-10) | Six Nessus plugins, all local patch checks (395728, 395732, 395734, 395735, 395736, 395739), whose KBs match MSRC; a direct check "iis2bleed DC" still in the pipeline (240221). Context for the scanner note in IOCS.md |
+| [Qualys](https://blog.qualys.com/vulnerabilities-threat-research/2026/12/09/nemesiis-cve-2026-142748-find-and-fix-exploited-asp-net-servers-now) (2026-12-09, updated 2026-12-11) | No IIS2Bleed QID of its own; the December 10 update behind QID 92535 "also includes the December 8 fix for iis2bleed"; the short-name 404 then 206 pairing, with 404s alone as scanner noise |
+| [Orca](https://orca.security/resources/blog/iis2bleed-windows-http-sys-flaw-chains-memory-leak-into-unauthenticated-rce-on-iis-servers/), [CSA](https://labs.cloudsecurityalliance.org/research/csa-research-note-nemesiis-iis2bleed-aspnet-rce-20261209-csa/), [Stingrai](https://www.stingrai.io/blog/iis2bleed-cve-2026-145705-http-sys-check-fix), [Security Affairs](https://securityaffairs.com/205069/hacking/iis2bleed-how-an-http-2-crash-in-windows-became-remote-code-execution-on-iis.html), [SOC Prime](https://socprime.com/blog/cve-2026-145705-iis2bleed-vulnerability-enables-information-disclosure-and-remote-code-execution-on-microsoft-iis-servers/), [mnemonic](https://www.mnemonic.io/resources/blog/advisory-nemesiis-and-iis2bleed-vulnerabilities-in-microsoft-iis-cve-2026-142748-and-cve-2026-145705/), [haxset](https://haxset.com/blog/iis2bleed-iis-http2-vulnerability-affected-versions-patch-workaround), [safeguard.sh](https://safeguard.sh/resources/blog/nemesiis-cve-2026-142748-iis2bleed-aspnet-iis-response-guide), [OpenCVE](https://app.opencve.io/insights/iis2bleed) | Cross-checks of the preconditions, the workaround and the exploitation status; `machineKey` via `configSource` (Stingrai); the `cs-version` field is off by default (Stingrai); search for processes spawned by `w3wp.exe` (CSA) |
 
 ## ViewState forensics (step 6)
 
@@ -95,6 +102,8 @@ set what event 1316 means and which markers a logged payload shows.
 | [Enabling HTTP/3 on Windows Server 2022](https://techcommunity.microsoft.com/blog/networkingblog/enabling-http3-support-on-windows-server-2022/2676880) | `EnableHttp3` (opt-in on Server 2022), `EnableAltSvc`, restart needed |
 | [KB 4032720](https://learn.microsoft.com/troubleshoot/windows-server/windows-security/deploy-custom-cipher-suite-ordering) | `EnableHttp2Tls` 0 disables HTTP/2, 1 enables it; restart |
 | [IIS custom log fields](https://learn.microsoft.com/iis/configuration/system.applicationhost/sites/site/logfile/customfields/) | Logging a request header (`Range`, `X-Forwarded-For`) as a custom field: the instructions in the README and the coverage rows. The script does not change IIS |
+| [IIS registry keys (KB 954864)](https://learn.microsoft.com/troubleshoot/iis/use-registry-keys) | The IIS file cache under `InetInfo\Parameters`: `MaxCachedFileSize` (bytes, "The default value of this key is 256 KB"), `MaxCachedFileSizeInMB` ("the effective maximum cached file size is the sum of both values"), `DisableMemoryCache` ("When this registry key is set to a nonzero value, the file cache is disabled"). The 256 KB the researchers name is this default (I2B-EXP-005) |
+| [When HTTP.sys does not cache (KB 817445)](https://learn.microsoft.com/troubleshoot/developer/webapps/iis/general/instances-httpsys-not-cache) | HTTP.sys does not cache a response to a request with a `Range` header and "does not try to send ranged responses" from its cache: a range reply is built by IIS and written to the IIS log, so the log rules do not miss it because of the kernel cache |
 | [RFC 9110, section 14](https://www.rfc-editor.org/rfc/rfc9110.html#section-14) | The byte-range syntax the `Range` parser accepts (open-ended and suffix ranges, a list of ranges) and how a correct server answers it |
 
 The crash dump locations are read from the server's own `CrashControl` key, not from a list in the script.
@@ -109,6 +118,7 @@ Read at README or rule level, or through defensive summaries of the code; nothin
 - [ionsec/iis2bleed-detector](https://github.com/ionsec/iis2bleed-detector): Sigma staging rule (GET, `~` in the stem, 404 or 405, excluding 404.5), a 5-minute staging-to-ranges correlation, a bugcheck rule on event 1001, and Suricata rules (two open-ended ranges; multipart 206).
 - [benyoungnz/nemesiis-iis2bleed-detection](https://github.com/benyoungnz/nemesiis-iis2bleed-detection): YARA for `~[0-9]{1,2}.con(fig)?` in IIS logs, an explicit `machineKey` in `web.config`, and a `MEMORY.DMP` header with bugcheck 0x3B (the dump-header check reads the same field). Its IP list belongs to NemesIIS.
 - [hpguru123/iisbleed-detection](https://github.com/hpguru123/iisbleed-detection) (2026-12-09): Sigma, YARA-L and KQL for `w3wp.exe` starting shells, LOLBAS proxies, download, persistence, credential and recon tools. Corroborates the wider High list of `w3wp.exe` children in 1.2.0.
+- [Ibonok/CVE-2026-145705-Poc](https://github.com/Ibonok/CVE-2026-145705-Poc) (2026-12-11; README only, read through the GitHub API with control characters stripped): rebuilt from iis2bleed.com; a `bytes=0-99` probe, two GETs of the vehicle, then `WEB~1.CON`, `WEB~2.CON` and `/web.config` twice each, then `Range: bytes=<size>-,<n>-`; it refuses vehicles under 4 KB because of the 0x3B crash. A test replays this sequence: the script reports it as I2B-LOG-001.
 - [initconf/iis2bleed](https://github.com/initconf/iis2bleed): Zeek package; short-name requests and the `HTTP_non_positive_content_range` weird on 206 replies.
 - [soufianetahiri lab notes](https://github.com/soufianetahiri/iis2bleed-nemesiis-iocs) (HoneyLabs' lab, a disposable unpatched Server 2022): the trigger Range regex; "malformed range replies were logged as 200, not 206"; "response body larger than the requested file"; `Content-Range: bytes 0-18446744073709551614/`; event 1316 "expected, not tested".
 
@@ -134,6 +144,7 @@ Read at README or rule level, or through defensive summaries of the code; nothin
 | Meaning of 1316 "Viewstate was invalid" | Mandiant: the key matched and the payload was deserialized. Elastic: also logged for ViewState under an old key. | Medium; High only when the logged payload shows code-execution markers |
 | Per-binding disable | Kudelski: `sslFlags` 4 / 16 cover only changed bindings. Stingrai: `netsh http` `disablehttp2` / `disablequic`. All others: only the registry change stops both the over-read and the crash. | Bindings are context; only the three registry values at DWORD 0 count as the workaround |
 | HTTP/3 default | Kudelski: off on Server 2022 unless `EnableHttp3` = 1. Stingrai: "may be on by default on later versions". | A missing value is not treated as off |
+| Largest cached file | The researchers: files up to 256 KB are cached and used as vehicles. Microsoft (KB 954864): 256 KB is the default of `MaxCachedFileSize`, which a server can raise. | The limit is read from the server (I2B-EXP-005) and never set below 256 KB |
 | Hunting window | Kudelski: from 2026-12-08, optionally 2026-11-21. Stingrai: keep logs from 2026-11-01. | Default `-Since` 2026-11-21 |
 
 ## Not used, or not read
@@ -172,14 +183,25 @@ Read at README or rule level, or through defensive summaries of the code; nothin
   not IIS2Bleed. See Valystrum NemesIIS Hunt.
 - **GreyNoise tags for CVE-2026-145705:** search results say they were created on 2026-12-11; GreyNoise refused
   every automated fetch (403), and an online IP list could not be used offline anyway.
+- **Qualys QIDs 92522 and 92524** (named by Kudelski): no Qualys page confirms them; Qualys itself names none for
+  IIS2Bleed. **Server 2025 hotpatch KB5143439** (named by the axoncs/IIS2heal script): not in MSRC's data for
+  CVE-2026-145705 or CVE-2026-105519 (trust rule 1).
+- **"Second request within 10 seconds"** (`frequentHitThreshold` 2, `frequentHitTimePeriod` 10 s in IIS
+  `serverRuntime`): Microsoft ties these defaults to the `IsFrequentlyHit` API, not to the file cache, so the
+  script does not time the two staging requests.
+- **fleet-filter "lab run"** (17-of-12/fleet-filter): a Python emulation of IIS in a container, not real IIS;
+  not used as log evidence.
 - **NemesIIS indicators shown next to IIS2Bleed** (Blumira, benyoung.blog, the benyoungnz IP list): they
   belong to CVE-2026-142748.
 - **Could not be read on 2026-12-11:** BleepingComputer and The Hacker News (HTTP 403), Cloudflare Radar (403),
   GreyNoise (403), SOCRadar (403), the Indusface WAF documentation (406), ACSC advisory 2020-006 (403), SANS ISC
   (bot check), security.com (connection reset), lovguiden.dk (429), the MSRC HTML page (JavaScript only; the API
-  was read), the Hann1bl3L3ct3r and Ibonok repositories (refused, or not found at the guessed address), MyCERT (not
+  was read), the Hann1bl3L3ct3r repository (refused), MyCERT (not
   found or not fetched; CIRCL TR-106 was read on 2026-12-12). The BleepingComputer article's claims (credits, request
   counts, what leaks, other HTTP.sys applications, tested builds) were checked against iis2bleed.com instead.
+- **Could not be read on 2026-12-12:** the ACSC alert "Further critical vulnerabilities in Microsoft web
+  applications" and Rapid7's entry on vulners.com (HTTP 403), the FortiGuard signature pages (bot check), and
+  Broadcom's Symantec protection bulletin for IIS2Bleed (rendered by JavaScript, empty to a fetch).
 
 ## Limits you should know about
 
@@ -190,7 +212,8 @@ Read at README or rule level, or through defensive summaries of the code; nothin
 - Some thresholds are design choices, not sourced facts, and are named as such in the code: 4 KB plus 256
   bytes per part of slack over the expected body; at most 64 parts and 512 characters in a `Range` value;
   Low confidence for one I2B-LOG-004 condition and Moderate for two or more; the 50 000-entry identity cache,
-  500 000 analysed lines and 250 paired clients. None of them raises a finding on its own.
+  500 000 analysed lines and 250 paired clients; the larger reading of Microsoft's ambiguous sentence on
+  `MaxCachedFileSize` (it only widens the file-cache limit). None of them raises a finding on its own.
 - The chain rows (I2B-CHAIN-001) are ordered in time only. Event 1316 and process events carry no request ID,
   so a link to a log pair is an overlap, not proof of cause.
 

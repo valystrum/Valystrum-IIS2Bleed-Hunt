@@ -14,7 +14,7 @@
 
     Step 1 checks the Windows revision against Microsoft's fixed builds, for a pending restart and for a feature-management override
     that names the fix's feature flag. Step 2 checks whether
-    HTTP/2 or HTTP/3 is enabled in HTTP.sys. Step 3 lists which config and backup files the published routes can reach
+    HTTP/2 or HTTP/3 is enabled in HTTP.sys and reads the size limit of the IIS file cache. Step 3 lists which config and backup files the published routes can reach
     and what kind of secret they hold. Step 4 hunts the IIS logs for a staging request followed by a range reply from
     the same client on the same site, and for other traces of the public tools. Step 5 looks for HTTP.sys crash
     bugchecks in the event log (1001 and Kernel-Power 41, read from the event data in any language) and crash dumps. Step 6 looks for signs that a leaked key was used: ViewState events,
@@ -50,7 +50,7 @@
 
 .NOTES
     Product:   Valystrum IIS2Bleed Hunt
-    Version:   1.2.1
+    Version:   1.3.0
     Copyright: (c) 2026 Valystrum and contributors
     License:   MIT (see LICENSE)
     Project:   valystrum-iis2bleed-hunt - contributions welcome, see CONTRIBUTING.md
@@ -117,6 +117,17 @@ function ConvertTo-SslFlags([string]$Value) {
     foreach ($name in $Value -split '[,\s]+') { if ($map.ContainsKey($name.ToLowerInvariant())) { $n = $n -bor $map[$name.ToLowerInvariant()] } }
     $n
 }
+# Largest file the IIS file cache holds (Microsoft KB 954864, InetInfo\Parameters): MaxCachedFileSize in bytes, default 256 KB (the researchers'
+# 256 KB), plus MaxCachedFileSizeInMB ("the effective maximum cached file size is the sum of both values"). The page also says that defining only
+# MaxCachedFileSize adds 256 KB; the larger reading is taken. Only DWORD values count. Never below 256 KB: the result only widens what steps 3
+# and 4 treat as cacheable, so a misread setting cannot hide a file.
+function Get-FileCacheLimit($Reg) {
+    $size = $Reg['MaxCachedFileSize']; $mb = $Reg['MaxCachedFileSizeInMB']
+    $dword = { param($v) $n = [long]$v; if ($n -lt 0) { $n += 4294967296 }; $n }   # a DWORD above 2 GB reads as a negative Int32
+    $limit = $(if ($size -is [int]) { & $dword $size } else { 256KB }) + $(if ($mb -is [int]) { (& $dword $mb) * 1MB } else { 0 })
+    if ($size -is [int] -and $mb -isnot [int]) { $limit += 256KB }
+    [math]::Max([long]256KB, $limit)
+}
 # An 8.3 alias exists when Windows reports a short name that differs from the long name (e.g. WEB~1.CON for web.config).
 function Test-ShortName([string]$Name, [string]$ShortName) {
     [bool]($ShortName -and $ShortName -ne $Name -and $ShortName -match '~\d')
@@ -147,14 +158,15 @@ function Get-WebConfigLeakInfo([string]$Text) {
 # Files the published routes can leak (iis2bleed.com): web.config by its 8.3 name, split .config files and backups by their real name.
 $LeakFileRx = '\.(?:config|bak|old|orig)$'
 # Whether a published route reaches a file that holds a secret. $HasShort: $true, $false, or $null when the 8.3 name could not be read.
-function Get-LeakRoute([string]$Name, [long]$Length, $HasShort, [string]$ShortName, [bool]$Closed) {
-    $text, $open = if ($Length -gt 256KB) { 'it is larger than 256 KB, so the IIS file cache does not hold it', $false }
+# $CacheLimit: Get-FileCacheLimit for this server.
+function Get-LeakRoute([string]$Name, [long]$Length, $HasShort, [string]$ShortName, [bool]$Closed, [long]$CacheLimit = 256KB) {
+    $text, $open = if ($Length -gt $CacheLimit) { "it is larger than $([math]::Round($CacheLimit / 1KB)) KB, the largest file the IIS file cache holds here", $false }
         elseif ($Name -ne 'web.config') { "it is reachable by its real name: IIS caches it, then answers $(if ($Name -match '\.config$') { '404.7' } else { '404.3' }); neither a ""~"" rule nor runAllManagedModulesForAllRequests closes that", $true }
         elseif ($Closed) { 'runAllManagedModulesForAllRequests="true" or a "~" deny rule closes its 8.3 route', $false }
         elseif ($null -eq $HasShort) { 'its 8.3 name could not be read, so the route is taken as open', $true }
         elseif (-not $HasShort) { 'it has no 8.3 short name, so the published route does not reach it (other cached files can still leak)', $false }
         else { "its 8.3 name $ShortName exists and nothing closes the route", $true }
-    [pscustomobject]@{ Text = $text; Open = $open; Known = -not ($Name -eq 'web.config' -and $Length -le 256KB -and -not $Closed -and $null -eq $HasShort) }
+    [pscustomobject]@{ Text = $text; Open = $open; Known = -not ($Name -eq 'web.config' -and $Length -le $CacheLimit -and -not $Closed -and $null -eq $HasShort) }
 }
 # Conclusion for a file that holds a secret. It says whether a published route reaches it NOW; it never claims theft.
 # $Patched: $true, $false, or $null (Microsoft lists no row: build predates HTTP/2). $Inherited: a framework config outside every web root.
@@ -572,7 +584,8 @@ function Get-ReplyEvidence($r, [scriptblock]$SizeOf) {
 # I2B-LOG-003  a staging request without a paired reply: a protected short name is Medium (recon or an attempt), the rest Info (scanners).
 # I2B-LOG-004  a suspicious HTTP.sys range response without a paired staging request, one row per client and site listing each condition
 #              seen: replies with Win32 998 (a 200 with 998 counts here only: one community lab saw malformed range replies logged as 200),
-#              a 206 larger than the file and its ranges, four or more 206 for one 4-256 KB static file within 60 s. Medium; confidence
+#              a 206 larger than the file and its ranges, four or more 206 within 60 s for one static file of 4 KB up to the file-cache
+#              limit ($MaxCachedBytes: 256 KB unless the server raised it, see Get-FileCacheLimit). Medium; confidence
 #              Low for one condition, Moderate for two or more.
 # I2B-LOG-005  a logged Range value with the trigger shape: High / High, an attempt (exposure scanners send it too); Medium / Moderate
 #              when every such request was HTTP/1.x. Distinct second offsets are listed: the tools sweep them (Elastic: 256, 512, 1024,
@@ -584,7 +597,8 @@ function Get-ReplyEvidence($r, [scriptblock]$SizeOf) {
 #              pairs +/-30 s. One vendor, and not the attack order on its face: Medium, confidence Moderate with reply evidence, else Low.
 function Find-Iis2BleedLogHit {
     param([string[]]$Files, [datetime]$SinceUtc, [hashtable]$SeenFields, [scriptblock]$SizeOf, $TrustedNets,
-        [int]$WindowSeconds = 600, [int]$StrongSeconds = 30, [int]$SkewSeconds = 2, [int]$MaxRows = 10, [int]$MaxClients = 250, [int]$MaxRecords = 500000)
+        [int]$WindowSeconds = 600, [int]$StrongSeconds = 30, [int]$SkewSeconds = 2, [int]$MaxRows = 10, [int]$MaxClients = 250, [int]$MaxRecords = 500000,
+        [long]$MaxCachedBytes = 256KB)
     $rows = New-Object System.Collections.Generic.List[object]
     # shortcut: at most $MaxRecords prefiltered lines are analysed (memory); a coverage row says so. Raise it for very busy servers.
     $pass1 = @(Select-W3CRecord $Files $LogPrefilter $SinceUtc $SeenFields $TrustedNets | Select-Object -First ($MaxRecords + 1))
@@ -706,8 +720,9 @@ function Find-Iis2BleedLogHit {
         }
         if ($max -lt 4) { continue }
         $f = Get-FileFact $t[0] $SizeOf
-        if ($f -and $f.Length -ge 0 -and ($f.Length -lt 4KB -or $f.Length -gt 256KB)) { continue }   # the tools use vehicles of 4 KB to 256 KB (iis2bleed.com)
-        & $note $t[0] "$max partial responses for $(Get-ShortText $t[0].UriStem 200) within 60 s ($($t.Count) in total), first [$(Format-LogRecord $t[0])]; the public tools sweep several ranges over one cached file of 4 KB to 256 KB, browsers rarely ask for parts of small files"
+        # the tools use vehicles of 4 KB to 256 KB (iis2bleed.com); 256 KB is the default file-cache limit, so a server that raised it ($MaxCachedBytes) can cache larger ones
+        if ($f -and $f.Length -ge 0 -and ($f.Length -lt 4KB -or $f.Length -gt $MaxCachedBytes)) { continue }
+        & $note $t[0] "$max partial responses for $(Get-ShortText $t[0].UriStem 200) within 60 s ($($t.Count) in total), first [$(Format-LogRecord $t[0])]; the public tools sweep several ranges over one cached file of 4 KB to $([math]::Round($MaxCachedBytes / 1KB)) KB, browsers rarely ask for parts of small files"
     }
     $susp = @($cond.Keys | Sort-Object { $cond[$_].Count } -Descending)
     foreach ($k in @($susp | Select-Object -First $MaxRows)) {
@@ -847,7 +862,7 @@ function Get-EvtData($Evt) {
 # powershell.exe -File passes "a,b" as one string, so entries are also split on commas.
 $TrustedNets = @(foreach ($t in @($TrustedProxy | ForEach-Object { "$_" -split '[,\s]+' } | Where-Object { $_ })) { $n = ConvertTo-IpNet $t; if (-not $n) { throw "-TrustedProxy: '$t' is not an IP address or CIDR range (a /0 range is refused)." }; $n })
 
-Write-Host "Valystrum IIS2Bleed Hunt v1.2.1 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
+Write-Host "Valystrum IIS2Bleed Hunt v1.3.0 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
 Write-Host "IIS2Bleed (CVE-2026-145705) hunt on $env:COMPUTERNAME - window $($Since.ToString('yyyy-MM-dd')) to now" -ForegroundColor Cyan
 
 # ================================================================= 1. Patch status
@@ -896,6 +911,20 @@ foreach ($n in 'EnableHttp2Tls', 'EnableHttp2Cleartext', 'EnableHttp3', 'EnableA
     Add-Finding 'HTTP.sys protocol setting' 'Info' "HKLM\SYSTEM\CurrentControlSet\Services\HTTP\Parameters\$n = $shown" -RuleId I2B-EXP-002
 }
 $protocolsOff = Test-ProtocolsDisabled $reg
+# The IIS file cache the over-read reads past (Microsoft KB 954864). Its size limit sets which files steps 3 and 4 treat as cacheable.
+$inetInfo = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\InetInfo\Parameters' -ErrorAction SilentlyContinue
+$cacheReg = @{}
+foreach ($n in 'MaxCachedFileSize', 'MaxCachedFileSizeInMB', 'DisableMemoryCache') { $cacheReg[$n] = if ($inetInfo -and $inetInfo.PSObject.Properties[$n]) { $inetInfo.$n } else { $null } }
+$cacheLimit = Get-FileCacheLimit $cacheReg
+$cacheSet = @(foreach ($n in 'MaxCachedFileSize', 'MaxCachedFileSizeInMB', 'DisableMemoryCache') {
+    $v = $cacheReg[$n]
+    if ($null -eq $v) { continue }
+    if ($v -is [int]) { "$n = $v" } else { "$n = ""$v"" (not a DWORD, ignored)" }
+})
+$cacheText = if ($cacheSet) { "IIS file cache settings in HKLM\SYSTEM\CurrentControlSet\Services\InetInfo\Parameters: $($cacheSet -join ', ')." } else { 'IIS file cache settings: none set, so the Windows default applies (files up to 256 KB are cached, the limit the researchers name).' }
+if ($cacheLimit -gt 256KB) { $cacheText += " Files up to $([math]::Round($cacheLimit / 1KB)) KB can be cached here, more than the 256 KB default: steps 3 and 4 use this larger limit." }
+if ($cacheReg['DisableMemoryCache'] -is [int] -and $cacheReg['DisableMemoryCache'] -ne 0) { $cacheText += ' DisableMemoryCache turns the IIS file cache off. No source has tested IIS2Bleed with it, so nothing else in this report relies on it.' }
+Add-Finding 'IIS file cache' 'Info' $cacheText -EvidenceType Context -RuleId I2B-EXP-005
 
 $ahc = "$env:windir\System32\inetsrv\config\applicationHost.config"
 $cfg = $null; $ahcText = ''
@@ -961,7 +990,7 @@ foreach ($wc in $leakFiles) {
     $short = $null; $hasShort = $null
     if ($isWebConfig -and $fso) { try { $short = $fso.GetFile($wc.FullName).ShortName; $hasShort = Test-ShortName $wc.Name $short } catch { $hasShort = $null } }
     $closed = $info.AllManaged -or $info.DenyTilde -or $globalInfo.AllManaged -or $globalInfo.DenyTilde
-    $route = Get-LeakRoute $wc.Name $wc.Length $hasShort $short $closed
+    $route = Get-LeakRoute $wc.Name $wc.Length $hasShort $short $closed $cacheLimit
     $exp = Get-KeyExposure $route $patched $protocolsOff $false
     $sev = if ($exp.Conclusion -eq 'NoPublishedRouteDetected') { 'Info' } else { 'Medium' }
     $detail = "$($wc.FullName) holds [$($secrets -join ', ')]. Conclusion: $($exp.Conclusion): $($exp.Why)." + $(if ($sev -eq 'Medium') { ' This server can leak it now: install the fix (step 1), then rotate these secrets.' } else { ' If the server was reachable over HTTP/2 or HTTP/3 without the fix, rotate them: patching does not invalidate a key that already leaked.' }) + $(if ($info.ExplicitKey) { $KeyUseText }) + ' A secret that can leak is not a secret that was taken; steps 4 and 6 look for use.'
@@ -985,7 +1014,7 @@ foreach ($id in $keyFiles.Keys) {
     $same = @($keyFiles[$id] | Sort-Object -Unique)
     if ($same.Count -gt 1) { Add-Finding 'Shared machineKey' 'Info' "The same explicit machineKey is in $($same.Count) files: $($same -join '; '). One leak exposes every site that uses it (and every web farm node with a copy, which this host cannot see): rotate it everywhere at once. Compared in memory; no key or fingerprint is written." -EvidenceType Context -RuleId I2B-KEY-004 }
 }
-Add-Finding 'web.config' 'Info' "$($leakFiles.Count) config or backup file(s) checked. Auto-generated keys are not stored in web.config and do not leak this way; any cached static file of up to 256 KB can." -RuleId I2B-KEY-005
+Add-Finding 'web.config' 'Info' "$($leakFiles.Count) config or backup file(s) checked. Auto-generated keys are not stored in web.config and do not leak this way; any cached static file of up to $([math]::Round($cacheLimit / 1KB)) KB can." -RuleId I2B-KEY-005
 
 # ================================================================= 4. IIS logs
 Write-Section '4. IIS logs (staging request then range reply, tool traces)'
@@ -1013,7 +1042,7 @@ $sizeOf = {
 }
 $logRows = @()
 if ($logFiles.Count) {
-    $logRows = @(Find-Iis2BleedLogHit -Files $logFiles.FullName -SinceUtc $Since.ToUniversalTime() -SeenFields $seenFields -SizeOf $sizeOf -TrustedNets $TrustedNets)
+    $logRows = @(Find-Iis2BleedLogHit -Files $logFiles.FullName -SinceUtc $Since.ToUniversalTime() -SeenFields $seenFields -SizeOf $sizeOf -TrustedNets $TrustedNets -MaxCachedBytes $cacheLimit)
     foreach ($row in $logRows) { Add-Finding $row.Check $row.Severity $row.Detail -EvidenceType $row.EvidenceType -Confidence $row.Confidence -RuleId $row.RuleId }
     if (-not $seenFields.Count) { Add-Finding 'IIS log coverage' 'Info' 'No IIS log has a #Fields: line: they are not in W3C format, so step 4 could not read them. Switch the sites to W3C logging.' -EvidenceType CoverageGap -RuleId I2B-COV-001 }
     # Whether clients reach this server over HTTP/2 or HTTP/3 directly, not only through a front-end that terminates it. Newest logs first, stop at the first hit.
