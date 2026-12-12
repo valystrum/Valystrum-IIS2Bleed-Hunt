@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-12
+
+### Changed
+- README limitations: `AutoGenerate` machineKeys are not read (they live in the registry, not in a file, and no
+  source shows IIS2Bleed leaking them), and behind a load balancer the script must run on every backend node.
+  No change to the checks.
+
 ## [1.2.0] - 2026-12-12
 
 ### Added
