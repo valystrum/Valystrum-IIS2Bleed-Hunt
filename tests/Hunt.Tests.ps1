@@ -658,6 +658,45 @@ Describe 'Correlation windows, sites and evidence (I2B-LOG-001 / 002)' {
         $p[0].EvidenceType | Should -Be 'PotentialDataExfiltration'
         $p[0].Detail | Should -Match 'sent 30000 bytes'
     }
+    It 'pairs a 206 logged <Skew> s before staging as I2B-LOG-006, Medium / <Conf> (Win32 <W>)' -ForEach @(
+        @{ Skew = 1; W = '0';   Conf = 'Low' }
+        @{ Skew = 2; W = '998'; Conf = 'Moderate' }
+    ) {
+        $r = @(Find-In @($H
+            "2026-12-09 10:00:0$(5 - $Skew) W3SVC1 GET /a.png 203.0.113.9 HTTP/2 206 0 $W 900 -"
+            '2026-12-09 10:00:05 W3SVC1 GET /WEB~1.CON 203.0.113.9 HTTP/2 404 0 0 300 -'))
+        $f = @($r | Where-Object RuleId -eq 'I2B-LOG-006')
+        $f.Count | Should -Be 1
+        $f[0].Severity | Should -Be 'Medium'
+        $f[0].Confidence | Should -Be $Conf
+        $f[0].Detail | Should -Match "logged $Skew s before"
+        @($r | Where-Object RuleId -eq 'I2B-LOG-003').Count | Should -Be 0
+    }
+    It 'does not pair a 206 logged 3 s before staging' {
+        $r = @(Find-In @($H
+            '2026-12-09 10:00:02 W3SVC1 GET /a.png 203.0.113.9 HTTP/2 206 0 998 900 -'
+            '2026-12-09 10:00:05 W3SVC1 GET /WEB~1.CON 203.0.113.9 HTTP/2 404 0 0 300 -'))
+        @($r | Where-Object RuleId -in 'I2B-LOG-001', 'I2B-LOG-002', 'I2B-LOG-006').Count | Should -Be 0
+        @($r | Where-Object RuleId -eq 'I2B-LOG-003').Count | Should -Be 1
+    }
+    It 'prefers the pair in order over one logged out of order' {
+        $r = @(Find-In @($H
+            '2026-12-09 10:00:04 W3SVC1 GET /a.png 203.0.113.9 HTTP/2 206 0 0 900 -'
+            '2026-12-09 10:00:05 W3SVC1 GET /WEB~1.CON 203.0.113.9 HTTP/2 404 0 0 300 -'
+            '2026-12-09 10:00:06 W3SVC1 GET /a.png 203.0.113.9 HTTP/2 206 0 998 900 -'))
+        @($r | Where-Object RuleId -eq 'I2B-LOG-001').Count | Should -Be 1
+        @($r | Where-Object RuleId -eq 'I2B-LOG-006').Count | Should -Be 0
+    }
+    It 'lists the second offsets of a trigger-Range sweep' {
+        $r = @(Find-In @($H
+            '2026-12-09 10:00:00 W3SVC1 GET /vehicle.png 203.0.113.9 HTTP/2 206 0 998 900 bytes=99710-,256-'
+            '2026-12-09 10:00:01 W3SVC1 GET /vehicle.png 203.0.113.9 HTTP/2 206 0 998 900 bytes=99710-,512-'
+            '2026-12-09 10:00:02 W3SVC1 GET /vehicle.png 203.0.113.9 HTTP/2 206 0 998 900 bytes=99710-,2048-'
+            '2026-12-09 10:00:03 W3SVC1 GET /vehicle.png 203.0.113.9 HTTP/2 206 0 998 900 bytes=99710-,1024-') | Where-Object RuleId -eq 'I2B-LOG-005')
+        $r[0].Detail | Should -Match 'Second offsets: 256, 512, 1024, 2048 \(4 distinct'
+        $one = @(Find-In @($H, '2026-12-09 10:00:00 W3SVC1 GET /vehicle.png 203.0.113.9 HTTP/2 206 0 998 900 bytes=99710-,256-') | Where-Object RuleId -eq 'I2B-LOG-005')
+        $one[0].Detail | Should -Not -Match 'Second offsets'
+    }
     It 'carries client, site and time for the chain correlation' {
         $p = @(Pair '10:00:05' '998')
         $p[0].ClientIp | Should -Be '203.0.113.9'

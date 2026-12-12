@@ -49,7 +49,7 @@
 
 .NOTES
     Product:   Valystrum IIS2Bleed Hunt
-    Version:   1.1.1
+    Version:   1.1.2
     Copyright: (c) 2026 Valystrum and contributors
     License:   MIT (see LICENSE)
     Project:   valystrum-iis2bleed-hunt - contributions welcome, see CONTRIBUTING.md
@@ -557,10 +557,14 @@ function Get-ReplyEvidence($r, [scriptblock]$SizeOf) {
 #              a 206 larger than the file and its ranges, four or more 206 for one 4-256 KB static file within 60 s. Medium; confidence
 #              Low for one condition, Moderate for two or more.
 # I2B-LOG-005  a logged Range value with the trigger shape: High / High, an attempt (exposure scanners send it too); Medium / Moderate
-#              when every such request was HTTP/1.x. (A tool user agent is not checked: no first-hand vendor list, see SOURCES.md.)
+#              when every such request was HTTP/1.x. Distinct second offsets are listed: the tools sweep them (Elastic: 256, 512, 1024,
+#              2048 on one file). (A tool user agent is not checked: no first-hand vendor list, see SOURCES.md.)
+# I2B-LOG-006  no pair in order, but a 206 logged at most $SkewSeconds (2 s) BEFORE a caching staging request of the same client and site.
+#              IIS writes a line when the request completes and HTTP/2 runs requests side by side, so the order in the log can flip; Elastic
+#              pairs +/-30 s. One vendor, and not the attack order on its face: Medium, confidence Moderate with reply evidence, else Low.
 function Find-Iis2BleedLogHit {
     param([string[]]$Files, [datetime]$SinceUtc, [hashtable]$SeenFields, [scriptblock]$SizeOf, $TrustedNets,
-        [int]$WindowSeconds = 600, [int]$StrongSeconds = 30, [int]$MaxRows = 10, [int]$MaxClients = 250, [int]$MaxRecords = 500000)
+        [int]$WindowSeconds = 600, [int]$StrongSeconds = 30, [int]$SkewSeconds = 2, [int]$MaxRows = 10, [int]$MaxClients = 250, [int]$MaxRecords = 500000)
     $rows = New-Object System.Collections.Generic.List[object]
     # shortcut: at most $MaxRecords prefiltered lines are analysed (memory); a coverage row says so. Raise it for very busy servers.
     $pass1 = @(Select-W3CRecord $Files $LogPrefilter $SinceUtc $SeenFields $TrustedNets | Select-Object -First ($MaxRecords + 1))
@@ -602,8 +606,29 @@ function Find-Iis2BleedLogHit {
             $score = 4 * [int]($ev.Count -gt 0 -and $near) + 2 * [int]($ev.Count -gt 0) + [int]$near
             if ($null -eq $best -or $score -gt $best.Score -or ($score -eq $best.Score -and $gap -lt $best.Gap)) { $best = [pscustomobject]@{ Stage = $s[$i]; Reply = $b; Gap = $gap; Evidence = $ev; Near = $near; Score = $score } }
         }
+        $flip = $null
+        if (-not $best -and $SkewSeconds -gt 0) {
+            # I2B-LOG-006: a reply logged just before a caching staging request (log order flipped by completion time)
+            foreach ($b in $p) {
+                $after = @($s | Where-Object { $_.TimestampUtc -gt $b.TimestampUtc -and ($_.TimestampUtc - $b.TimestampUtc).TotalSeconds -le $SkewSeconds })
+                if (-not $after.Count) { continue }
+                $ev = @(Get-ReplyEvidence $b $SizeOf); $skew = ($after[0].TimestampUtc - $b.TimestampUtc).TotalSeconds
+                if ($null -eq $flip -or ($ev.Count -and -not $flip.Evidence.Count) -or ([bool]$ev.Count -eq [bool]$flip.Evidence.Count -and $skew -lt $flip.Skew)) { $flip = [pscustomobject]@{ Stage = $after[0]; Reply = $b; Skew = $skew; Evidence = $ev } }
+            }
+        }
         $r0 = $stageBy[$k][0]
-        if ($best) {
+        if ($flip) {
+            $correlated[$k] = $true
+            $marked = $flip.Evidence.Count -gt 0
+            $unsure = @($flip.Stage, $flip.Reply | Where-Object { $_.Trust -eq 'Uncertain' })
+            $h1 = "$($flip.Reply.Version)" -match '^HTTP/1'
+            $notes = @(if ($marked) { 'evidence on the reply: ' + ($flip.Evidence -join '; ') } else { 'no evidence on the reply beyond its status (a 206 alone is not confirmation)' })
+            if ($h1) { $notes += "the reply was $($flip.Reply.Version), which does not reach the bug (HTTP/2 or HTTP/3 only)" }
+            if ($unsure.Count) { $notes += "client identity uncertain: $($unsure[0].TrustNote)" }
+            $rows.Add((New-HuntRow 'IIS log: range reply logged just before a staging request' 'Medium' $(if ($marked) { 'PotentialDataExfiltration' } else { 'ExploitationAttempt' }) $(if ($marked -and -not $h1 -and -not $unsure.Count) { 'Moderate' } else { 'Low' }) 'I2B-LOG-006' `
+                "$(Get-ClientText $r0) got a range reply logged $([math]::Round($flip.Skew)) s before a staging request for a protected file: [$(Format-LogRecord $flip.Reply)] then [$(Format-LogRecord $flip.Stage)]. IIS logs a request when it completes and HTTP/2 runs requests side by side, so the two can be logged out of order (Elastic pairs them within 30 s either way); $($notes -join '; '). Not the published order on its face: review it with the requests around it." `
+                @{ ClientIp = $r0.ClientIp; SiteKey = $r0.SiteKey; TimeUtc = $flip.Stage.TimestampUtc; Trust = $(if ($unsure.Count) { 'Uncertain' } else { $r0.Trust }) }))
+        } elseif ($best) {
             $correlated[$k] = $true
             $t = $best.Reply.TimestampUtc
             $posts = @($rest | Where-Object { $_.Method -eq 'POST' -and $_.TimestampUtc -ge $t -and ($_.TimestampUtc - $t).TotalSeconds -le $WindowSeconds })
@@ -674,9 +699,11 @@ function Find-Iis2BleedLogHit {
         $f = $g.Group[0]
         $h1 = @($g.Group | Where-Object { "$($_.Version)" -match '^HTTP/1' }).Count -eq $g.Count
         $answers = (@($g.Group | ForEach-Object { "$($_.Status)$(if ($_.Win32) { '/' + $_.Win32 })" }) | Sort-Object -Unique) -join ', '
+        $offs = @($g.Group | ForEach-Object { (Get-RangeShape $_.Range).Ranges[1].Start } | Sort-Object -Unique)
+        $sweep = if ($offs.Count -gt 1) { " Second offsets: $(($offs | Select-Object -First 10) -join ', ')$(if ($offs.Count -gt 10) { ', ...' }) ($($offs.Count) distinct: the tools sweep them over one file)." } else { '' }
         $proto = if ($h1) { ' All were HTTP/1.x, which does not reach the bug.' } elseif (-not $f.Version) { ' Protocol not logged (cs-version).' } else { " Protocol $($f.Version)." }
         $rows.Add((New-HuntRow 'IIS log: Range header with the IIS2Bleed trigger shape' $(if ($h1) { 'Medium' } else { 'High' }) 'ExploitationAttempt' $(if ($h1) { 'Moderate' } else { 'High' }) 'I2B-LOG-005' `
-            "$(Get-ClientText $f): $($g.Count) request(s) with two open-ended ranges, the first starting after the second, first [$(Format-LogRecord $f) Range=$(Get-ShortText $f.Range 80)]. Answers (status/win32): $answers.$proto This is an attempt (exposure scanners send it too); it does not show memory was returned." `
+            "$(Get-ClientText $f): $($g.Count) request(s) with two open-ended ranges, the first starting after the second, first [$(Format-LogRecord $f) Range=$(Get-ShortText $f.Range 80)]. Answers (status/win32): $answers.$sweep$proto This is an attempt (exposure scanners send it too); it does not show memory was returned." `
             @{ ClientIp = $f.ClientIp; SiteKey = $f.SiteKey; TimeUtc = $f.TimestampUtc }))
     }
     $rows
@@ -690,11 +717,11 @@ function Find-Iis2BleedLogHit {
 # $ViewStates: TimeUtc, ClientIp, Strong. $Children: TimeUtc, Name, Shell. $Pages: TimeUtc, Path, Strong.
 function Get-ChainFinding($LogRows, $ViewStates, $Children, $Pages) {
     $vs = @($ViewStates | Where-Object { $_ } | Sort-Object TimeUtc); $ch = @($Children | Where-Object { $_ } | Sort-Object TimeUtc); $pg = @($Pages | Where-Object { $_ } | Sort-Object TimeUtc)
-    $leaks = @($LogRows | Where-Object { $_.RuleId -in 'I2B-LOG-001', 'I2B-LOG-002', 'I2B-LOG-005' -and $_.TimeUtc } | Sort-Object TimeUtc)
+    $leaks = @($LogRows | Where-Object { $_.RuleId -in 'I2B-LOG-001', 'I2B-LOG-002', 'I2B-LOG-005', 'I2B-LOG-006' -and $_.TimeUtc } | Sort-Object TimeUtc)
     if (-not $leaks.Count) {
         if ($vs.Count + $ch.Count + $pg.Count) {
             New-HuntRow 'Chain: post-exploitation without IIS2Bleed request evidence' 'Info' 'Context' 'Low' 'I2B-CHAIN-002' `
-                "Step 6 found $($vs.Count) ViewState event(s), $($ch.Count) process(es) started by w3wp.exe and $($pg.Count) new or changed page(s), but the IIS logs show no IIS2Bleed request (rules I2B-LOG-001, 002, 005). They are not attributed to IIS2Bleed: NemesIIS (CVE-2026-142748) and other ViewState attacks leave the same traces, and a key can leak in other ways. Missing log fields can also hide the requests (see Telemetry coverage)."
+                "Step 6 found $($vs.Count) ViewState event(s), $($ch.Count) process(es) started by w3wp.exe and $($pg.Count) new or changed page(s), but the IIS logs show no IIS2Bleed request (rules I2B-LOG-001, 002, 005, 006). They are not attributed to IIS2Bleed: NemesIIS (CVE-2026-142748) and other ViewState attacks leave the same traces, and a key can leak in other ways. Missing log fields can also hide the requests (see Telemetry coverage)."
         }
         return
     }
@@ -703,7 +730,7 @@ function Get-ChainFinding($LogRows, $ViewStates, $Children, $Pages) {
         $v = @($vs | Where-Object { $_.TimeUtc -ge $t }); $same = @($v | Where-Object { $_.ClientIp -and $_.ClientIp -eq $l.ClientIp })
         $c = @($ch | Where-Object { $_.TimeUtc -ge $t }); $p = @($pg | Where-Object { $_.TimeUtc -ge $t })
         if (-not ($v.Count + $c.Count + $p.Count)) { continue }
-        $first = if ($l.RuleId -eq 'I2B-LOG-005') { 'exploit-shaped request, no paired reply' } else { 'suspected information disclosure' }
+        $first = switch ($l.RuleId) { 'I2B-LOG-005' { 'exploit-shaped request, no paired reply' } 'I2B-LOG-006' { 'possible information disclosure, logged out of order' } default { 'suspected information disclosure' } }
         $stages = @("$first ($($l.RuleId), $($t.ToString('yyyy-MM-dd HH:mm:ss'))Z, client $($l.ClientIp))")
         if ($v.Count) { $stages += "possible stolen-key reuse: $($v.Count) ViewState event(s) 1316 after it, $($same.Count) from the same client" + $(if (@($v | Where-Object { $_.Strong }).Count) { ', with a deserialization payload' }) }
         if ($c.Count) { $stages += "post-exploitation: $($c.Count) process(es) started by w3wp.exe after it, first $($c[0].Name) at $($c[0].TimeUtc.ToString('yyyy-MM-dd HH:mm:ss'))Z" }
@@ -789,7 +816,7 @@ function Get-EvtData($Evt) {
 # powershell.exe -File passes "a,b" as one string, so entries are also split on commas.
 $TrustedNets = @(foreach ($t in @($TrustedProxy | ForEach-Object { "$_" -split '[,\s]+' } | Where-Object { $_ })) { $n = ConvertTo-IpNet $t; if (-not $n) { throw "-TrustedProxy: '$t' is not an IP address or CIDR range (a /0 range is refused)." }; $n })
 
-Write-Host "Valystrum IIS2Bleed Hunt v1.1.1 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
+Write-Host "Valystrum IIS2Bleed Hunt v1.1.2 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
 Write-Host "IIS2Bleed (CVE-2026-145705) hunt on $env:COMPUTERNAME - window $($Since.ToString('yyyy-MM-dd')) to now" -ForegroundColor Cyan
 
 # ================================================================= 1. Patch status
