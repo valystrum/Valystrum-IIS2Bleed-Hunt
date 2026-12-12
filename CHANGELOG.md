@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-12
+
 ### Changed
 - Docs: contribution rules for rule IDs and coverage gaps, rule ID in the bug report and PR templates,
   source note for 1.1.0 and the RFC 9110 link.
