@@ -145,6 +145,22 @@ Describe 'Leak routes (step 3)' {
         $r.Open | Should -Be $Open
         $r.Text | Should -Match $Text
     }
+    It 'reads the file-cache limit as <Limit> bytes for <Case> (KB 954864)' -ForEach @(
+        @{ Case = 'no values (Windows default)';            Reg = @{};                                                       Limit = 262144 }
+        @{ Case = 'MaxCachedFileSizeInMB only';             Reg = @{ MaxCachedFileSizeInMB = 2 };                            Limit = 262144 + 2097152 }
+        @{ Case = 'both values: their sum';                  Reg = @{ MaxCachedFileSize = 524288; MaxCachedFileSizeInMB = 1 }; Limit = 524288 + 1048576 }
+        @{ Case = 'MaxCachedFileSize only: plus 256 KB';     Reg = @{ MaxCachedFileSize = 1048576 };                           Limit = 1048576 + 262144 }
+        @{ Case = 'a lower MaxCachedFileSize: never below 256 KB'; Reg = @{ MaxCachedFileSize = 0; MaxCachedFileSizeInMB = 0 }; Limit = 262144 }
+        @{ Case = 'a DWORD above 2 GB (read as a negative Int32)'; Reg = @{ MaxCachedFileSize = -1; MaxCachedFileSizeInMB = 0 }; Limit = 4294967295 }
+        @{ Case = 'a string value (not a DWORD)';            Reg = @{ MaxCachedFileSize = '1048576' };                         Limit = 262144 }
+    ) {
+        Get-FileCacheLimit $Reg | Should -Be $Limit
+    }
+    It 'keeps a web.config over 256 KB reachable when the server caches larger files' {
+        $r = Get-LeakRoute 'web.config' 300KB $true 'WEB~1.CON' $false 1MB
+        $r.Open | Should -BeTrue
+        (Get-LeakRoute 'web.config' 2MB $true 'WEB~1.CON' $false 1MB).Text | Should -Match 'larger than 1024 KB'
+    }
     It 'lists only config, backup and code files and does not follow folder links' {
         $root = Join-Path $TestDrive 'site'; $out = Join-Path $TestDrive 'outside'
         New-Item -ItemType Directory -Force -Path "$root\sub", $out | Out-Null
@@ -706,6 +722,40 @@ Describe 'Correlation windows, sites and evidence (I2B-LOG-001 / 002)' {
         $p[0].Confidence | Should -Be 'High'
         $p[0].EvidenceType | Should -Be 'PotentialDataExfiltration'
         $p[0].Detail | Should -Match 'sent 30000 bytes'
+    }
+    It 'reports the request sequence a public PoC publishes as I2B-LOG-001 High / <Conf> (Range logged: <Logged>)' -ForEach @(
+        @{ Logged = $true; Conf = 'High' }, @{ Logged = $false; Conf = 'Moderate' }
+    ) {
+        # Ibonok/CVE-2026-145705-Poc README (community, corroboration only): a bytes=0-99 probe and two GETs of the vehicle, then WEB~1.CON,
+        # WEB~2.CON and /web.config twice each, then Range: bytes=<size>-,<n>- on the vehicle.
+        $lines = @(
+            '2026-12-09 10:00:00 W3SVC1 GET / 203.0.113.9 HTTP/2 200 0 0 700 -'
+            '2026-12-09 10:00:00 W3SVC1 GET /images/header.png 203.0.113.9 HTTP/2 206 0 0 400 bytes=0-99'
+            '2026-12-09 10:00:01 W3SVC1 GET /images/header.png 203.0.113.9 HTTP/2 200 0 0 27800 -'
+            '2026-12-09 10:00:01 W3SVC1 GET /images/header.png 203.0.113.9 HTTP/2 200 0 0 27800 -'
+            '2026-12-09 10:00:01 W3SVC1 GET /WEB~1.CON 203.0.113.9 HTTP/2 404 0 0 300 -'
+            '2026-12-09 10:00:01 W3SVC1 GET /WEB~1.CON 203.0.113.9 HTTP/2 404 0 0 300 -'
+            '2026-12-09 10:00:02 W3SVC1 GET /WEB~2.CON 203.0.113.9 HTTP/2 404 0 2 300 -'
+            '2026-12-09 10:00:02 W3SVC1 GET /WEB~2.CON 203.0.113.9 HTTP/2 404 0 2 300 -'
+            '2026-12-09 10:00:02 W3SVC1 GET /web.config 203.0.113.9 HTTP/2 404 7 0 300 -'
+            '2026-12-09 10:00:02 W3SVC1 GET /web.config 203.0.113.9 HTTP/2 404 7 0 300 -'
+            '2026-12-09 10:00:03 W3SVC1 GET /images/header.png 203.0.113.9 HTTP/2 206 0 0 27800 bytes=27487-,256-')
+        $hdr = $H
+        if (-not $Logged) { $lines = @($lines | ForEach-Object { $_ -replace ' \S+$' }); $hdr = $H -replace ' Range$' }
+        $r = @(Find-In (@($hdr) + $lines))
+        $p = @($r | Where-Object RuleId -eq 'I2B-LOG-001')
+        $p.Count | Should -Be 1
+        $p[0].Severity | Should -Be 'High'
+        $p[0].Confidence | Should -Be $Conf
+        $p[0].Detail | Should -Match '2 times before the reply'
+        @($r | Where-Object RuleId -eq 'I2B-LOG-005').Count | Should -Be ([int]$Logged)
+        @($r | Where-Object RuleId -in 'I2B-LOG-003', 'I2B-LOG-004', 'I2B-LOG-007').Count | Should -Be 0
+    }
+    It 'counts a burst on a vehicle over 256 KB only when the server caches files that large' {
+        $f = New-Log (@($H) + @(0..3 | ForEach-Object { "2026-12-09 10:00:0$_ W3SVC1 GET /big.png 203.0.113.9 HTTP/2 206 0 0 900 -" }))
+        $burst = { param($Rows) @($Rows | Where-Object { $_.RuleId -eq 'I2B-LOG-004' -and $_.Detail -match 'partial responses for /big\.png' }).Count }
+        & $burst @(Find-Iis2BleedLogHit -Files $f -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf { 300KB }) | Should -Be 0
+        & $burst @(Find-Iis2BleedLogHit -Files $f -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf { 300KB } -MaxCachedBytes 1MB) | Should -Be 1
     }
     It 'pairs a 206 logged <Skew> s before staging as I2B-LOG-006, Medium / <Conf> (Win32 <W>)' -ForEach @(
         @{ Skew = 1; W = '0';   Conf = 'Low' }

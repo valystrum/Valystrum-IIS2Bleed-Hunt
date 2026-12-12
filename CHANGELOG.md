@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-12
+
+### Added
+- I2B-EXP-005: the IIS file cache settings (`MaxCachedFileSize`, `MaxCachedFileSizeInMB`, `DisableMemoryCache`
+  under `InetInfo\Parameters`, Microsoft KB 954864). The 256 KB the researchers name is the default of this
+  cache. When a server raises it, step 3 (the leak routes) and step 4 (the vehicle-size limit of the burst
+  condition in I2B-LOG-004) use the larger value; a lower value is ignored, so the limit is never below 256 KB.
+  `DisableMemoryCache` is reported but changes no conclusion: no source has tested IIS2Bleed with it.
+- A test replays the request sequence published in a public PoC README (a `bytes=0-99` probe, two GETs of the
+  vehicle, `WEB~1.CON`, `WEB~2.CON` and `/web.config` twice each, then the trigger `Range`) and expects
+  I2B-LOG-001, with and without the `Range` field logged.
+
+### Changed
+- docs/IOCS.md: FortiGuard IPS signatures 63842 and 64189 (exploit attempts against IIS2Bleed and NemesIIS), and a
+  note on vulnerability scanners: Tenable's six plugins are local patch checks, its direct check is still in
+  development, and Qualys has no IIS2Bleed QID of its own. The out-of-band hotpatches KB5143588 and KB5143587 are
+  above the hotpatch thresholds (MSRC).
+- docs/SOURCES.md and README: rechecked on 2026-12-12 (MSRC still revision 1, "Exploited: No"; CISA's SSVC
+  assessment says Exploitation "none"); new sources (FortiGuard, Tenable, Qualys, Microsoft KB 954864 and KB 817445,
+  mnemonic, haxset, safeguard.sh, OpenCVE, the Ibonok PoC README); what was not used and why (unconfirmed Qualys
+  QIDs, a hotpatch KB missing from MSRC, the `frequentHitThreshold` defaults, an emulated lab run).
+- The bug report template asks for the version shown in the output instead of a fixed example.
+
 ## [1.2.1] - 2026-12-12
 
 ### Changed

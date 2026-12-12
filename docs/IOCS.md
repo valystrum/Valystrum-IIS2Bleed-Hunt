@@ -2,7 +2,8 @@
 
 **No vendor has published indicators of compromise (IPs, domains, user agents, hashes) for IIS2Bleed** as of
 2026-12-12 (rechecked in the afternoon for version 1.2.0: Microsoft still lists it as not exploited, it is not in
-CISA KEV, and the hashes, IPs and AES key in community kits all come from NemesIIS intrusions). The IPs and hashes that some pages list next to IIS2Bleed belong to NemesIIS (CVE-2026-142748);
+CISA KEV, and the hashes, IPs and AES key in community kits all come from NemesIIS intrusions; rechecked again for
+version 1.3.0: MSRC still revision 1, "Exploited: No", and CISA's own SSVC assessment says Exploitation "none"). The IPs and hashes that some pages list next to IIS2Bleed belong to NemesIIS (CVE-2026-142748);
 use [Valystrum NemesIIS Hunt](https://github.com/valystrum/Valystrum-NemesIIS-Hunt) for those. This page
 lists the behaviour patterns the script uses instead.
 
@@ -16,7 +17,8 @@ only source of a check.
 ## What the leak can return
 
 From the researchers (EQ, iis2bleed.com): `web.config` in full (`validationKey`, `decryptionKey`, connection
-strings); static files up to 256 KB, including protected files that IIS caches before it rejects an anonymous
+strings); static files up to 256 KB (the default limit of the IIS file cache, which `MaxCachedFileSize` and
+`MaxCachedFileSizeInMB` can raise: MD), including protected files that IIS caches before it rejects an anonymous
 request; files behind URL Authorization or authentication; the source code of `.aspx` pages; backup files and
 other files IIS refuses to serve, such as `.bak`; other users' page content from buffered dynamic responses sent
 with range support; heap metadata, including a pointer that gives away the heap's base address. Not leaked on
@@ -43,7 +45,7 @@ logged `c-ip`; `X-Forwarded-For` is used only when `c-ip` is in `-TrustedProxy` 
 | | For both: a reply logged as `HTTP/1.x` in `cs-version` | Medium / Low | The over-read needs HTTP/2 or HTTP/3 | MS, EQ |
 | I2B-LOG-003 | The 8.3 short name of a protected file (`~<n>.CON` / `.CONFIG`, `.BAK`, `.OLD`, and page source: `.ASP` for `.aspx`, `.ASA`, `.ASC`, `.MAS`, `.CS`, `.VB`), without a paired 206 | Medium / Moderate | Staging on its own: recon or an attempt; 8.3 scanners also send it. Page source and backups are on the researchers' list of what leaks; that they are staged by short name is an inference | EQ, KS, EL |
 | I2B-LOG-003 | Any other staging request (other short names, real-name config or backup requests) without a paired 206 | Info | Scanners | EQ |
-| I2B-LOG-004 | A suspicious HTTP.sys range response without a paired staging request, one row per client and site, **listing each condition seen**: (a) replies with `sc-win32-status` 998, status 206 or 200; (b) a 206 whose `sc-bytes` exceeds what the file and its logged ranges can give, plus 4 KB and 256 bytes per part; (c) four or more 206 for one static file of 4 KB to 256 KB within 60 s | Medium; confidence Low for one condition, Moderate for two or more | (a) The over-read side of Elastic's rule (one vendor); one community lab logged malformed range replies as 200. (b) The extra part of the reply is as long as the whole file (EQ); needs `sc-bytes`; skipped when the file was written after the request. (c) The tools sweep several ranges over one cached "vehicle" file; browsers rarely ask for parts of small files | EL, EQ; soufianetahiri lab notes; shamo0 scanner README |
+| I2B-LOG-004 | A suspicious HTTP.sys range response without a paired staging request, one row per client and site, **listing each condition seen**: (a) replies with `sc-win32-status` 998, status 206 or 200; (b) a 206 whose `sc-bytes` exceeds what the file and its logged ranges can give, plus 4 KB and 256 bytes per part; (c) four or more 206 for one static file of 4 KB up to the file-cache limit (256 KB unless the server raised it, I2B-EXP-005) within 60 s | Medium; confidence Low for one condition, Moderate for two or more | (a) The over-read side of Elastic's rule (one vendor); one community lab logged malformed range replies as 200. (b) The extra part of the reply is as long as the whole file (EQ); needs `sc-bytes`; skipped when the file was written after the request. (c) The tools sweep several ranges over one cached "vehicle" file; browsers rarely ask for parts of small files | EL, EQ; soufianetahiri lab notes; shamo0 scanner README |
 | I2B-LOG-005 | A logged `Range` value `bytes=<a>-,<b>-` with `a > b > 0` (exactly two open-ended ranges) | High / High; Medium / Moderate when every such request was `HTTP/1.x` | The trigger shape; needs a custom IIS log field for the `Range` request header. An attempt: exposure scanners send it too. The answers (status, Win32 status) are listed, and the distinct second offsets when there are several: the tools sweep them over one file (Elastic shows 256, 512, 1024 and 2048 on one `vehicle.png`) | EL, EQ, LU |
 | I2B-LOG-007 | A logged `Range` with two open-ended ranges, the first starting **before** the second (`bytes=1150-,4096-`) | Medium / Low | Not the trigger order, but the shape Lupovis' audit check sends (`bytes=<favicon size>-,4096-`) when the favicon is under 4 KB; ionsec 1006701 and ET 2072942 match open-ended pairs in either order. A probe; the answers (status, Win32) are listed | LU; ionsec; ET Open |
 | I2B-LOG-006 | No pair in order, but a 206 logged at most 2 s **before** a staging request that can have cached the file, same client and site | Medium; confidence Moderate with evidence on the reply, else Low | IIS writes a line when the request completes and HTTP/2 runs requests side by side, so the log order can flip. Elastic pairs within 30 s either way; the script allows only 2 s because a reply long before the staging request is not the attack order | EL |
@@ -78,6 +80,14 @@ Notes:
 | A request for an 8.3 short name ending in `.CON` | A staging request | PenTestIT Suricata 9145705 (also as Sigma); ET Open 2072941 (`/WEB~1.` then `CON` or `*`) |
 | A multipart 206 whose part reads `Content-Range: bytes N-(N-2)/size` (end below start), or `bytes 0-18446744073709551614/` | The leaking reply; only visible where TLS is terminated | EQ, KS, TA (Snort 3 SID 1:301788, server to client); PenTestIT Suricata 9145707 (Lua: a part whose end is below its start or past the file size); Zeek package initconf/iis2bleed (`HTTP_non_positive_content_range`) |
 | Two `GET` of one static file, two `GET /WEB~1.CON` (404), then one ranged `GET` over HTTP/2, then a `POST` to an `.aspx` page | The researchers' primed chain | EQ, LU |
+| An exploit attempt against IIS2Bleed or NemesIIS (what it matches is not published) | Fortinet: "The signature IDs 63842 and 64189 are available to detect exploit attempts targeting CVE-2026-142748 and CVE-2026-145705". An alert on one of them from the client of a log pair corroborates the pair; the signature pages could not be read, so which CVE fired needs the alert itself | FortiGuard threat signal 6691 (2026-12-09) |
+
+Vulnerability scanners: Tenable's six plugins for CVE-2026-145705 (395728, 395732, 395734, 395735, 395736, 395739)
+are local patch checks that send nothing to the web server. Its direct check "iis2bleed DC" (pipeline 240221) was
+still in development on 2026-12-10, and what it will send is not published. A check that talks to the server leaves
+requests in the IIS log that the log rules report like any other client: note the addresses of approved scanners.
+Qualys has no IIS2Bleed QID of its own: a host that passes its QID 92535 (the December 10 update) also has the
+fix, and one that fails it can still have the December 8 update.
 
 ## Event logs and dumps
 
@@ -104,9 +114,10 @@ no event 1316 or process (EL lab). The script cannot see that use of the key.
 | A value or subkey named `348054843` or `65368475` under `FeatureManagement\Overrides` (`Control` or `Policies\Microsoft`) | I2B-PATCH-003 | Exposure (Medium, Low confidence) when the fix is installed; Info otherwise. Nothing is reported when none exists, and that proves nothing: the default and the override key are unconfirmed | PT |
 | `EnableHttp2Tls`, `EnableHttp2Cleartext`, `EnableHttp3` not all `DWORD 0` on a server without the fix | I2B-EXP-001 | Exposure (Medium). A string value `"0"` is not counted as off | EQ, KS |
 | `cs-version` `HTTP/2` or `HTTP/3` in the server's own IIS logs (newest 30 files, first hit) | I2B-EXP-004 | Info: clients reach this server over the protocols the bug needs, so a front-end that terminates HTTP/2 does not shield it. None found means HTTP/1.x only for now, which is not a fix. Needs the `cs-version` field | EQ, MS |
+| IIS file cache: `MaxCachedFileSize`, `MaxCachedFileSizeInMB`, `DisableMemoryCache` under `HKLM\SYSTEM\CurrentControlSet\Services\InetInfo\Parameters` | I2B-EXP-005 | Info: the largest file the cache holds (256 KB by default; when the server sets the values, the sum Microsoft describes, taking the larger reading where its text is ambiguous). Steps 3 and 4 use it as the upper size limit, never below 256 KB. `DisableMemoryCache` is reported, but no source has tested IIS2Bleed with it, so it changes no conclusion | MD (KB 954864), EQ |
 | HTTPS binding `sslFlags` 4 (DisableHTTP2) / 16 (DisableQUIC) | I2B-EXP-003 | Info: covers only those bindings; "mixed" when some bindings opted out and others did not | MD, KS |
 | `web.config` with an explicit `machineKey` (hex `validationKey` / `decryptionKey`, also via `configSource`), a password in a connection string or `appSettings` value, or an `appSettings` value named like a secret, key or token | I2B-KEY-001 to 003 | One conclusion per file (below). Exposure (Medium) for `PotentiallyLeakable` and `RouteNotEstablished`; Info with rotation advice for `NoPublishedRouteDetected` | EQ, KS |
-| A split `.config` file or a backup (`.bak`, `.old`, `.orig`) under a web root that holds such a secret, up to 256 KB | I2B-KEY-001 to 003 | Reachable by its real name; neither a `~` rule nor `runAllManagedModulesForAllRequests` closes that | EQ |
+| A split `.config` file or a backup (`.bak`, `.old`, `.orig`) under a web root that holds such a secret, up to the file-cache limit (256 KB by default) | I2B-KEY-001 to 003 | Reachable by its real name; neither a `~` rule nor `runAllManagedModulesForAllRequests` closes that | EQ |
 | The same explicit `machineKey` in several files | I2B-KEY-004 | Info: one leak exposes all of them; rotate everywhere at once. Compared through an in-memory SHA-256, never written | |
 | An explicit `machineKey` in the .NET framework `machine.config` / root `web.config`, or in `applicationHost.config` | I2B-KEY-003 | Info: no published URL reaches it, but every site without its own key (in `applicationHost.config`: every site its `<location>` covers) inherits it | MD |
 | Auto-generated keys (no explicit `machineKey`) | | Not leakable this way: stored outside `web.config` | EQ, KS |
@@ -115,9 +126,9 @@ Key conclusions. None of them says a key was taken; a key that exists is not a k
 
 | Conclusion | Rule | When |
 |---|---|---|
-| `PotentiallyLeakable` | I2B-KEY-001 | A published route reaches the file (8.3 alias of `web.config` with nothing closing it; a split config or backup by its real name), the file is at most 256 KB, and the server lacks the fix with HTTP/2 or HTTP/3 not off |
+| `PotentiallyLeakable` | I2B-KEY-001 | A published route reaches the file (8.3 alias of `web.config` with nothing closing it; a split config or backup by its real name), the file is not larger than the file-cache limit (I2B-EXP-005; 256 KB by default), and the server lacks the fix with HTTP/2 or HTTP/3 not off |
 | `RouteNotEstablished` | I2B-KEY-002 | The same, but the 8.3 name could not be read, so the route cannot be decided |
-| `NoPublishedRouteDetected` | I2B-KEY-003 | No 8.3 alias, a `~` rule or `runAllManagedModulesForAllRequests`, over 256 KB, the fix installed, HTTP/2 and HTTP/3 off, a build that predates HTTP/2, or an inherited framework config |
+| `NoPublishedRouteDetected` | I2B-KEY-003 | No 8.3 alias, a `~` rule or `runAllManagedModulesForAllRequests`, larger than the file-cache limit, the fix installed, HTTP/2 and HTTP/3 off, a build that predates HTTP/2, or an inherited framework config |
 
 ## Fixed versions (December 8, 2026)
 
@@ -134,7 +145,9 @@ From Microsoft's MSRC update guide (CVE-2026-145705, revision 1). The Windows re
 | Windows 11 26H1 | KB5135564 | 28000.3779 | |
 
 The December 10 out-of-band update for CVE-2026-105519 supersedes these KBs and has a higher revision on every
-build above, so a server that has it also has the IIS2Bleed fix. Windows Server 2016, Server 2012 / 2012 R2
+build above, so a server that has it also has the IIS2Bleed fix. Its hotpatches, KB5143588 for Server 2025
+(26100.33922) and KB5143587 for Windows 11 24H2 / 25H2 / 26H2 (.10187), are above the hotpatch thresholds too (MSRC CVRF
+`2026-Dec`, read 2026-12-12). Windows Server 2016, Server 2012 / 2012 R2
 and Windows 11 23H2 have no row for CVE-2026-145705. Server 2012 / 2012 R2 predate HTTP/2 in HTTP.sys (MD).
 
 The researchers ran the exploit against 20348.5866 (Server 2022, November 2026), 26100.7309 (Server 2025,
@@ -164,6 +177,7 @@ IIS2Bleed, and this repository does not keep a speculative list.
 | I2B-EXP-002 | HTTP.sys protocol setting | The HTTP.sys values as found |
 | I2B-EXP-003 | IIS binding, IIS config | HTTPS bindings (mixed or not); `applicationHost.config` missing or unreadable |
 | I2B-EXP-004 | HTTP/2 or HTTP/3 in IIS logs | Whether clients reach the server over HTTP/2 or HTTP/3 directly (`cs-version`, newest 30 logs) |
+| I2B-EXP-005 | IIS file cache | The file-cache settings as found and the size limit steps 3 and 4 use |
 | I2B-KEY-001 | web.config / Config or backup leak route | `PotentiallyLeakable` |
 | I2B-KEY-002 | web.config / Config or backup leak route | `RouteNotEstablished` |
 | I2B-KEY-003 | web.config / Config or backup leak route, Inherited machineKey | `NoPublishedRouteDetected` |
