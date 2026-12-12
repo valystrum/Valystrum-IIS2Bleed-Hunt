@@ -11,7 +11,7 @@ body:
     id: version
     attributes:
       label: Script version
-      placeholder: "1.0.0"
+      placeholder: "1.1.0"
     validations:
       required: true
   - type: input
@@ -31,8 +31,8 @@ body:
   - type: input
     id: check
     attributes:
-      label: Step / check name
-      placeholder: "3. HTTP/2 or HTTP/3 enabled"
+      label: Step / check name and rule ID
+      placeholder: "4. IIS log: staging request then range reply, I2B-LOG-002"
   - type: textarea
     id: details
     attributes:

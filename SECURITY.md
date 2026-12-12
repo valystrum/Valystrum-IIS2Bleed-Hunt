@@ -10,7 +10,7 @@ Report it privately through GitHub: **Security → Report a vulnerability** on t
 
 Include:
 - Windows and PowerShell version
-- The step and check name from the report
+- The step, check name and rule ID (`RuleId` column) from the report
 - Steps to reproduce (remove secrets, keys and customer data first)
 
 ## Not a vulnerability: use a normal issue

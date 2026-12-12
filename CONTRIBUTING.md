@@ -23,12 +23,18 @@ of this project. Please follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 1. Add it to the data block at the top of `src/Valystrum-IIS2Bleed-Hunt.ps1` (`$ShortNameRx`,
    `$ProtectedShortRx`, `$RealNameStageRx`, `$VehicleExt`, `$LogPrefilter`, `$BugcheckRx`,
-   `$ViewStateMarkerRx`, `Test-OverreadRange`) or to `Find-Iis2BleedLogHit`. A new log pattern usually also
+   `$ViewStateMarkerRx`, `Get-RangeShape`) or to `Find-Iis2BleedLogHit`. A new log pattern usually also
    needs a branch in `$LogPrefilter`, or `Select-String` never hands the line to the parser.
    Keep every pure function above the `helpers` header: the tests load only that block.
-2. Add a row to the right table in `docs/IOCS.md` with its context, severity and source.
+2. Give it a rule ID (`I2B-<AREA>-<NNN>`, never reuse or renumber an existing one) and add it to the right
+   table and to the *Rule IDs* table in `docs/IOCS.md`, with its context, severity and source. A test fails
+   when a rule ID in the script is missing from `docs/IOCS.md`.
 3. Add a test in `tests/Hunt.Tests.ps1`, including a benign line that must **not** match.
 4. Add an entry under `Unreleased` in `CHANGELOG.md`.
+
+A status code alone (a 206, a 404) is never confirmation: confidence High needs evidence beyond it. Requests
+are paired per client and site, and the client comes from `X-Forwarded-For` only through `-TrustedProxy`.
+No speculative IP, domain, user-agent or hash lists: indicators need a first-hand vendor source.
 
 ## Adding or changing fixed builds
 
@@ -38,8 +44,11 @@ Update `Get-FixedHttpSysRevision` and `$FixKBs` from the MSRC affected-product d
 ## Adding or changing a check
 
 - Use the existing helpers: `Add-Finding` (severity `High` = the published exploitation pattern or a strong
-  artifact, `Medium` = suspicious or one source, `Info` = context), `Get-Evt` (safe event-log reads) and
-  `Get-EvtData` (event fields by name).
+  artifact, `Medium` = suspicious or one source, `Info` = context; always pass `-RuleId`, a test checks it),
+  `New-HuntRow` (a row from a pure function), `Get-Evt` (safe event-log reads) and `Get-EvtData` (event fields
+  by name).
+- Missing telemetry (a log field, an event log, a process audit) is a coverage gap: report it with
+  `-EvidenceType CoverageGap` or a Telemetry coverage row, never as a clean result.
 - A check that says the server is exposed (unpatched, HTTP/2 or HTTP/3 on, a leakable secret) rather than
   attacked belongs in `$ExposureChecks`, so the summary does not count it as an indicator. A test confirms
   every listed name exists.

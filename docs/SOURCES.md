@@ -5,7 +5,9 @@ trusting it. Nothing here was taken from memory or from a single summary: each p
 was fetched and compared with the script.
 
 **Last verified: 2026-12-11** (version 1.0.1; MSRC revision 1 of CVE-2026-145705 and revision 2 of
-CVE-2026-105519, the CISA KEV feed released 2026-12-11 20:18 UTC). The situation changes quickly. Check the
+CVE-2026-105519, the CISA KEV feed released 2026-12-11 20:18 UTC). Version 1.1.0 (2026-12-12) added no vendor
+sources; its two new references, Microsoft's IIS custom log fields page and RFC 9110, were fetched on
+2026-12-12. The situation changes quickly. Check the
 pages below for newer guidance, and see [CONTRIBUTING.md](../CONTRIBUTING.md) to add it.
 
 ## Trust rules
@@ -80,7 +82,7 @@ set what event 1316 means and which markers a logged payload shows.
 | [Enabling HTTP/3 on Windows Server 2022](https://techcommunity.microsoft.com/blog/networkingblog/enabling-http3-support-on-windows-server-2022/2676880) | `EnableHttp3` (opt-in on Server 2022), `EnableAltSvc`, restart needed |
 | [KB 4032720](https://learn.microsoft.com/troubleshoot/windows-server/windows-security/deploy-custom-cipher-suite-ordering) | `EnableHttp2Tls` 0 disables HTTP/2, 1 enables it; restart |
 | [IIS custom log fields](https://learn.microsoft.com/iis/configuration/system.applicationhost/sites/site/logfile/customfields/) | Logging a request header (`Range`, `X-Forwarded-For`) as a custom field: the instructions in the README and the coverage rows. The script does not change IIS |
-| [RFC 9110, section 14](https://www.rfc-editor.org/rfc/rfc9110#section-14) | The byte-range syntax the `Range` parser accepts (open-ended and suffix ranges, a list of ranges) and how a correct server answers it |
+| [RFC 9110, section 14](https://www.rfc-editor.org/rfc/rfc9110.html#section-14) | The byte-range syntax the `Range` parser accepts (open-ended and suffix ranges, a list of ranges) and how a correct server answers it |
 
 The crash dump locations are read from the server's own `CrashControl` key, not from a list in the script.
 
