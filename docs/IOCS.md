@@ -1,9 +1,9 @@
 # Detection patterns: CVE-2026-145705 (IIS2Bleed)
 
 **No vendor has published indicators of compromise (IPs, domains, user agents, hashes) for IIS2Bleed** as of
-2026-12-12 (rechecked in the afternoon for version 1.2.0: Microsoft still lists it as not exploited, it is not in
-CISA KEV, and the hashes, IPs and AES key in community kits all come from NemesIIS intrusions; rechecked again for
-version 1.3.0: MSRC still revision 1, "Exploited: No", and CISA's own SSVC assessment says Exploitation "none"). The IPs and hashes that some pages list next to IIS2Bleed belong to NemesIIS (CVE-2026-142748);
+2026-12-13 (rechecked for version 1.3.3: MSRC still revision 1, "Exploited: No", it is not in CISA KEV, CISA's own
+SSVC assessment says Exploitation "none", and the hashes, IPs and AES key in community kits all come from NemesIIS
+intrusions). The IPs and hashes that some pages list next to IIS2Bleed belong to NemesIIS (CVE-2026-142748);
 use [Valystrum NemesIIS Hunt](https://github.com/valystrum/Valystrum-NemesIIS-Hunt) for those. This page
 lists the behaviour patterns the script uses instead.
 
@@ -149,9 +149,10 @@ From Microsoft's MSRC update guide (CVE-2026-145705, revision 1). The Windows re
 | Windows 11 26H1 | KB5135564 | 28000.3779 | |
 
 The December 10 out-of-band update for CVE-2026-105519 supersedes these KBs and has a higher revision on every
-build above, so a server that has it also has the IIS2Bleed fix. Its hotpatches, KB5143588 for Server 2025
-(26100.33922) and KB5143587 for Windows 11 24H2 / 25H2 / 26H2 (.10187), are above the hotpatch thresholds too (MSRC CVRF
-`2026-Dec`, read 2026-12-12). Windows Server 2016, Server 2012 / 2012 R2
+build above, so a server that has it also has the IIS2Bleed fix. MSRC's FAQ for CVE-2026-105519 (revision 2.1,
+2026-12-12) says so too: the cumulative out-of-band update "provides both sets of fixes". Its hotpatches, KB5143588
+for Server 2025 (26100.33922) and KB5143587 for Windows 11 24H2 / 25H2 / 26H2 (.10187), are above the hotpatch
+thresholds too (MSRC CVRF `2026-Dec` and update guide API, rechecked 2026-12-13). Windows Server 2016, Server 2012 / 2012 R2
 and Windows 11 23H2 have no row for CVE-2026-145705. Server 2012 / 2012 R2 predate HTTP/2 in HTTP.sys (MD).
 
 The researchers ran the exploit against 20348.5866 (Server 2022, November 2026), 26100.7309 (Server 2025,
