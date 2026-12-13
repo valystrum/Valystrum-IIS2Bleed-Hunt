@@ -193,6 +193,8 @@ Describe 'Patterns' {
     }
     It 'knows the protected short name <Uri>' -ForEach @(
         @{ Uri = '/WEB~1.CON' }, @{ Uri = '/APP~12.CONFIG' }, @{ Uri = '/DEFAUL~1.ASP' }, @{ Uri = '/WEB~1.BAK' }, @{ Uri = '/GLOBAL~1.ASA' }, @{ Uri = '/SITE~1.MAS' }, @{ Uri = '/web%7e1.con' }
+        # Split config files and machine.config (Velociraptor Windows.Detection.NemesIIS, Khatim-Aly README)
+        @{ Uri = '/CONNEC~1.CON' }, @{ Uri = '/APPSET~1.CON' }, @{ Uri = '/MACHIN~1.CON' }
     ) {
         $Uri | Should -Match $ProtectedShortRx
     }
@@ -764,6 +766,20 @@ Describe 'Correlation windows, sites and evidence (I2B-LOG-001 / 002)' {
             @(0..3 | ForEach-Object { "2026-12-09 10:00:0$_ W3SVC1 GET /css/style.css $($q[$_]) 203.0.113.9 HTTP/2 206 0 0 900" }))
         $r = @(Find-Iis2BleedLogHit -Files $f -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf { 184050 })
         @($r | Where-Object { $_.RuleId -eq 'I2B-LOG-004' -and $_.Detail -match '4 partial responses for /css/style\.css' }).Count | Should -Be 1
+    }
+    It 'reports a run with no range reply (Splunk attack_data iis2bleed dataset) as staging only, not as a pair' {
+        # splunk/attack_data datasets/emerging_threats/iis2bleed/iis.log (2026-12-10), first run, fields cut to those the check reads:
+        # four GETs of the vehicle, two WEB~1.CON 404s with Win32 0, two GETs with a cache-busting query, all over HTTP/1.1, no 206.
+        $l = @('#Fields: date time s-sitename cs-method cs-uri-stem cs-uri-query c-ip cs-version sc-status sc-substatus sc-win32-status') +
+            @(1..4 | ForEach-Object { '2026-12-10 16:21:39 W3SVC1 GET /Content/Site.css - 198.51.100.10 HTTP/1.1 200 0 0' }) +
+            @(1..2 | ForEach-Object { '2026-12-10 16:21:39 W3SVC1 GET /WEB~1.CON - 198.51.100.10 HTTP/1.1 404 0 0' }) +
+            @('2026-12-10 16:21:39 W3SVC1 GET /Content/Site.css probe=2645299708 198.51.100.10 HTTP/1.1 200 0 0'
+              '2026-12-10 16:21:39 W3SVC1 GET /Content/Site.css r=2977461471 198.51.100.10 HTTP/1.1 200 0 0')
+        $r = @(Find-In $l)
+        $r.Count | Should -Be 1
+        $r[0].RuleId | Should -Be 'I2B-LOG-003'
+        $r[0].Severity | Should -Be 'Medium'
+        $r[0].Detail | Should -Match 'No range reply to this client'
     }
     It 'pairs a 206 logged <Skew> s before staging as I2B-LOG-006, Medium / <Conf> (Win32 <W>)' -ForEach @(
         @{ Skew = 1; W = '0';   Conf = 'Low' }

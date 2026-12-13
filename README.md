@@ -224,8 +224,8 @@ An indicator outranks exposure, and exposure outranks a coverage gap. Without `-
 src/Valystrum-IIS2Bleed-Hunt.ps1   the hunt script
 tests/Hunt.Tests.ps1               Pester tests (build map, patterns, config parsing, IIS log hunt and correlation
                                    windows, Range parser, proxy identity, key conclusions, chain, telemetry coverage,
-                                   ViewState, file-cache limit, a public PoC's request sequence, redaction, CSV
-                                   safety, rule IDs)
+                                   ViewState, file-cache limit, a public PoC's request sequence, Splunk's generated
+                                   dataset, redaction, CSV safety, rule IDs)
 docs/IOCS.md                       detection patterns, rule IDs, fixed builds and workaround, with sources
 docs/SOURCES.md                    every source, how it was checked, where sources disagree
 .github/workflows/ci.yml           PSScriptAnalyzer + Pester on Windows
