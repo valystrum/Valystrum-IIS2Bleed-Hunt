@@ -18,7 +18,9 @@ entries); none of the vendor pages below shows a revision after 2026-12-11, exce
 Version 1.3.0, on the evening of 2026-12-12: the MSRC CVRF `2026-Dec` still has CVE-2026-145705 at revision 1.0
 ("Exploited: No"), the KEV feed is unchanged, CISA's own SSVC assessment says Exploitation "none", and the new
 sources below (FortiGuard, Tenable, Qualys, Microsoft's file-cache documentation, another public PoC README) add
-no indicators.
+no indicators. Version 1.3.2 (2026-12-13) adds only community PoC READMEs, found through sploitus.com and read
+through the GitHub API; they name no user agents and add no indicators. The vendor sources were not rechecked
+for it.
 
 The situation changes quickly. Check the pages below for newer guidance, and see [CONTRIBUTING.md](../CONTRIBUTING.md) to add it.
 
@@ -123,6 +125,29 @@ Read at README or rule level, or through defensive summaries of the code; nothin
 - [benyoungnz/nemesiis-iis2bleed-detection](https://github.com/benyoungnz/nemesiis-iis2bleed-detection): YARA for `~[0-9]{1,2}.con(fig)?` in IIS logs, an explicit `machineKey` in `web.config`, and a `MEMORY.DMP` header with bugcheck 0x3B (the dump-header check reads the same field). Its IP list belongs to NemesIIS.
 - [hpguru123/iisbleed-detection](https://github.com/hpguru123/iisbleed-detection) (2026-12-09): Sigma, YARA-L and KQL for `w3wp.exe` starting shells, LOLBAS proxies, download, persistence, credential and recon tools. Corroborates the wider High list of `w3wp.exe` children in 1.2.0.
 - [Ibonok/CVE-2026-145705-Poc](https://github.com/Ibonok/CVE-2026-145705-Poc) (2026-12-11; README only, read through the GitHub API with control characters stripped): rebuilt from iis2bleed.com; a `bytes=0-99` probe, two GETs of the vehicle, then `WEB~1.CON`, `WEB~2.CON` and `/web.config` twice each, then `Range: bytes=<size>-,<n>-`; it refuses vehicles under 4 KB because of the 0x3B crash. A test replays this sequence: the script reports it as I2B-LOG-001.
+- PoC READMEs found through [sploitus.com](https://sploitus.com/?query=CVE-2026-145705) on 2026-12-13 and read
+  through the GitHub API with control characters stripped (no code was opened):
+  - [kasem545/IIS2Bleed-CVE-2026-145705](https://github.com/kasem545/IIS2Bleed-CVE-2026-145705) (2026-12-11):
+    `GET /WEB~1.CON` twice, then `Range: bytes=184050-,256-` on `/css/style.css` over HTTP/2; vehicles of 4 to
+    256 KB; a vehicle under 2 KB crashes the host with 0x3B. Its detection list adds a new query string on every
+    vehicle request (`?i2b=<n>`) and an RST_STREAM right after the 206 (both under "Not used"), and a forged
+    `__VIEWSTATE` POST followed by `cmd.exe` under `w3wp.exe` (I2B-PROC). Its KB numbers match MSRC.
+  - [Khatim-Aly/IIS2Bleed-POC](https://github.com/Khatim-Aly/IIS2Bleed-POC) (2026-12-13): two GETs of the vehicle
+    (`/assets/logo.png`, `/iisstart.png`), two `GET /WEB~1.CON`, then `Range: bytes=<size>-,<n>-`; default short
+    names `WEB~1.CON,WEB~2.CON`; vehicles of 4 to 256 KB that answer `Accept-Ranges: bytes`; bugchecks 0x3B and
+    0x12E; names `MACHIN~1.CON` among the short names to look for (I2B-LOG-003 matches it). Its lab table lists
+    third-party addresses it scanned: they are not indicators and are not copied here.
+  - [Hann1bl3L3ct3r/IIS2Bleed](https://github.com/Hann1bl3L3ct3r/IIS2Bleed) (2026-12-11): crawls up to 10 pages of
+    the site for vehicles of 4 to 256 KB in the target's application pool, requests `WEB~1.CON`, `WEB~2.CON` and
+    `/web.config` twice each, sends `Range: bytes={size}-,{N}-`, and by default adds a random query string to
+    every vehicle request so the kernel URI cache does not answer it; then a forged `__VIEWSTATE` POST. It
+    advises watching for `w3wp.exe` starting `cmd.exe`. A test checks that such a burst is still counted.
+  - [seifallahhomrani1/CVE-2026-145705](https://github.com/seifallahhomrani1/CVE-2026-145705) (2026-12-12): after
+    the leak, a forged ViewState POST, PrintSpoofer fetched with `certutil`, `icacls` granting `IIS_IUSRS`
+    write access to `C:\inetpub\wwwroot`, and a SharPyShell web shell (`sharpyshell.aspx`, or a chosen name such
+    as `app_debug.aspx`): children of `w3wp.exe` (I2B-PROC-001 to 003) and a new page (I2B-FILE-001).
+  - [YOLOP0wn/iis2bleed-exploit](https://github.com/YOLOP0wn/iis2bleed-exploit) (2026-12-11): the README says only
+    that the exploit must run through a local intercepting proxy. Nothing to detect on the server.
 - [initconf/iis2bleed](https://github.com/initconf/iis2bleed): Zeek package; short-name requests and the `HTTP_non_positive_content_range` weird on 206 replies.
 - [soufianetahiri lab notes](https://github.com/soufianetahiri/iis2bleed-nemesiis-iocs) (HoneyLabs' lab, a disposable unpatched Server 2022): the trigger Range regex; "malformed range replies were logged as 200, not 206"; "response body larger than the requested file"; `Content-Range: bytes 0-18446744073709551614/`; event 1316 "expected, not tested".
 
@@ -132,7 +157,7 @@ Read at README or rule level, or through defensive summaries of the code; nothin
 |---|---|---|
 | Severity | Microsoft 7.5, information disclosure only. The researchers 9.8 for the full chain on IIS with an explicit key. | Reports the patch level as exposure, and the leakable keys separately |
 | Server 2016, Windows 11 23H2 | No MSRC row. Truesec: cannot be cleared. Equixly: every HTTP.sys build examined was vulnerable. Indusface lists 23H2 as affected. | Medium exposure: no fix listed, turn off HTTP/2 and HTTP/3 |
-| Public PoC | Kudelski, Orca, CSA (2026-12-09): none; the researchers' exploit is private. Truesec, PenTestIT, HoneyLabs: third-party PoCs from 2026-12-08 leak `web.config` and keys. HoneyLabs says two 2026-12-11 exploits reach code execution (not verified). | Treats the leak as public |
+| Public PoC | Kudelski, Orca, CSA (2026-12-09): none; the researchers' exploit is private. Truesec, PenTestIT, HoneyLabs: third-party PoCs from 2026-12-08 leak `web.config` and keys. HoneyLabs says two 2026-12-11 exploits reach code execution; the kasem545 and Hann1bl3L3ct3r READMEs of that day describe it (not run). | Treats the leak as public |
 | Exploitation in the wild | Microsoft, Talos, HoneyLabs, Blumira, Binary Defense, CERT-EU, FortiGuard, CISA (SSVC "none"): not seen (Blumira's title says otherwise; the activity was NemesIIS, and HoneyLabs misreads it as IIS2Bleed). Previdian: 74 probes from 8 addresses on 2026-12-10 and 11, none on 2026-12-12, no successful leak shown; its CVE page labels the CVE exploited and cites a Unit 42 "KEV confirmation" that CISA's catalog does not reflect. SOCRadar (unread, 403): an IR team saw code execution it links to the chain. | No compromise claims from exposure; log patterns are exploitation attempts |
 | CVSS 9.8 | Press quotes the researchers at 9.8 for the chain; iis2bleed.com itself shows Microsoft's 7.5. | Unchanged: patch level as exposure, keys separately |
 | Bugcheck 0x12E | iis2bleed.com: a fragment-cache application crashed with 0x12E. Phoenix Security: that path was not demonstrated. | Both codes stay Medium / Low |
@@ -170,6 +195,18 @@ Read at README or rule level, or through defensive summaries of the code; nothin
   is not tied to a CVE. Neither changes the exploitation status.
 - **User agents of public tools** (`iis2bleed-poc/1.0`, `iis2bleed-audit/2.0`, `python-httpx`): PenTestIT names
   them from a summary of the code, and they could not be confirmed at the repositories. Trust rule 3: not used.
+  None of the PoC READMEs found through sploitus on 2026-12-13 names a user agent.
+- **Cache-busting query strings** (`?i2b=<n>` in the kasem545 README, a random query string in Hann1bl3L3ct3r):
+  each name is one tool's choice. Trust rule 3: not checked. The burst condition of I2B-LOG-004 groups by
+  `cs-uri-stem`, so a changing query string does not hide a burst.
+- **An HTTP/2 RST_STREAM right after the 206** (the kasem545 README's detection list): one community source, no
+  vendor rule names it, and it shows only on the wire, not in IIS logs or on the server.
+- **PoC claims that do not fit the published bug:** TheCyberGeek/iis2bleed-research is described on sploitus as
+  "HTTP/2 request smuggling" with ViewState; seifallahhomrani1 says its tool works on Server 2012 R2, whose IIS
+  8.5 has no HTTP/2. Neither is used.
+- **Packet Storm files 246535, 247567 and 246895** ("Microsoft HTTP.sys Information Disclosure", "Microsoft
+  Windows HTTP.sys Information Disclosure", "Microsoft IIS / ASP.NET CVE Auditor"): sploitus links only to the
+  code. Not opened (trust rule 4).
 - **HTTPERR logs:** no source documents an `s-reason` value for IIS2Bleed. One community triage script raises
   Medium on more than 50 malformed-request reasons, which its own comment presents as an assumption. Not parsed.
 - **A 401 as a staging request:** iis2bleed.com says IIS caches protected files before it rejects an anonymous
@@ -200,7 +237,7 @@ Read at README or rule level, or through defensive summaries of the code; nothin
 - **Could not be read on 2026-12-11:** BleepingComputer and The Hacker News (HTTP 403), Cloudflare Radar (403),
   GreyNoise (403), SOCRadar (403), the Indusface WAF documentation (406), ACSC advisory 2020-006 (403), SANS ISC
   (bot check), security.com (connection reset), lovguiden.dk (429), the MSRC HTML page (JavaScript only; the API
-  was read), the Hann1bl3L3ct3r repository (refused), MyCERT (not
+  was read), the Hann1bl3L3ct3r repository (refused; its README was read through the GitHub API on 2026-12-13), MyCERT (not
   found or not fetched; CIRCL TR-106 was read on 2026-12-12). The BleepingComputer article's claims (credits, request
   counts, what leaks, other HTTP.sys applications, tested builds) were checked against iis2bleed.com instead.
 - **Could not be read on 2026-12-12:** the ACSC alert "Further critical vulnerabilities in Microsoft web

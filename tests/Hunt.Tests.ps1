@@ -757,6 +757,14 @@ Describe 'Correlation windows, sites and evidence (I2B-LOG-001 / 002)' {
         & $burst @(Find-Iis2BleedLogHit -Files $f -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf { 300KB }) | Should -Be 0
         & $burst @(Find-Iis2BleedLogHit -Files $f -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf { 300KB } -MaxCachedBytes 1MB) | Should -Be 1
     }
+    It 'counts a burst when every request carries its own query string (cache-busting)' {
+        # kasem545 and Hann1bl3L3ct3r READMEs (community): a unique query string on each vehicle request, logged in cs-uri-query.
+        $q = 'i2b=256', 'i2b=512', 'i2b=1024', 'i2b=2048'
+        $f = New-Log (@('#Fields: date time s-sitename cs-method cs-uri-stem cs-uri-query c-ip cs-version sc-status sc-substatus sc-win32-status sc-bytes') +
+            @(0..3 | ForEach-Object { "2026-12-09 10:00:0$_ W3SVC1 GET /css/style.css $($q[$_]) 203.0.113.9 HTTP/2 206 0 0 900" }))
+        $r = @(Find-Iis2BleedLogHit -Files $f -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf { 184050 })
+        @($r | Where-Object { $_.RuleId -eq 'I2B-LOG-004' -and $_.Detail -match '4 partial responses for /css/style\.css' }).Count | Should -Be 1
+    }
     It 'pairs a 206 logged <Skew> s before staging as I2B-LOG-006, Medium / <Conf> (Win32 <W>)' -ForEach @(
         @{ Skew = 1; W = '0';   Conf = 'Low' }
         @{ Skew = 2; W = '998'; Conf = 'Moderate' }
