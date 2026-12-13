@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-13
+
+### Added
+- A test checks that the burst condition of I2B-LOG-004 still counts four partial responses for one file when
+  every request carries its own query string, as public tools do to keep the kernel URI cache from answering.
+
+### Changed
+- docs/SOURCES.md: five PoC READMEs found through sploitus.com (kasem545, Khatim-Aly, Hann1bl3L3ct3r,
+  seifallahhomrani1, YOLOP0wn) added to the community list, as corroboration only. They confirm the trigger
+  `Range`, the `WEB~1.CON` / `WEB~2.CON` staging requests, vehicles of 4 to 256 KB and the `w3wp.exe` children
+  after a forged ViewState, and name no user agents. Added to "Not used": cache-busting query names such as
+  `?i2b=<n>` (one tool each, trust rule 3), an RST_STREAM after the 206 (one community source, network only), two
+  PoC claims that do not fit the bug, and three Packet Storm files that are code only.
+- docs/IOCS.md: a note that the burst condition ignores `cs-uri-query`, and the new READMEs as sources of the
+  burst condition. No change to the checks.
+
 ## [1.3.1] - 2026-12-12
 
 ### Changed
