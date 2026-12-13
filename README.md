@@ -7,7 +7,7 @@ out-of-bounds read over HTTP/2 and HTTP/3 that can leak an IIS `web.config`, inc
 The script checks a Windows IIS server for whether it is exposed, which secrets the published routes can
 leak, and the traces an attack leaves: a staging request followed by a 206 in the IIS logs, HTTP.sys crash
 bugchecks, ViewState payloads and processes started by `w3wp.exe`. It uses Microsoft's fixed builds and the
-detection guidance of the researchers, Kudelski, Elastic and others (December 8–12, 2026; the full list is
+detection guidance of the researchers, Kudelski, Elastic and others (December 8–13, 2026; the full list is
 in [docs/SOURCES.md](docs/SOURCES.md)). It changes nothing on the server. Its only output is a CSV report.
 
 [![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
@@ -23,10 +23,10 @@ Open source under the MIT License. Contributions are welcome: see [CONTRIBUTING.
 |---|---|
 | CVE | CVE-2026-145705 ("IIS2Bleed") |
 | Severity | Microsoft: CVSS 7.5, Important, CWE-125 (out-of-bounds read), information disclosure. The researchers rate the full chain on IIS 9.8. |
-| Affected | HTTP.sys on Windows Server 2019, 2022, 2025, Windows 10 1809 / 21H2 / 22H2, Windows 11 24H2 to 26H2 and 26H1, when HTTP/2 or HTTP/3 is on (HTTP/2 is on by default for HTTPS on IIS 10). |
+| Affected | HTTP.sys on Windows Server 2019, 2022, 2025, Windows 10 1809 / 21H2 / 22H2, Windows 11 24H2 to 26H2 and 26H1, when HTTP/2 or HTTP/3 is on (HTTP/2 is on by default for HTTPS on IIS 10). Products installed on these Windows versions are exposed through it: Siemens, for example, lists Desigo CC, SiPass, SIPORT and Siveillance Video (SSA-774070); the Windows update fixes them. |
 | No fix listed | Windows Server 2016, Windows 11 23H2 and older releases: Microsoft lists no row, and Truesec says they cannot be cleared. |
-| Fixed | December 8, 2026 Windows cumulative update (also in the December 10 out-of-band IIS update) |
-| Exploited | Microsoft: No (still revision 1 on 2026-12-12). Not in CISA KEV (catalog 2026.12.11), and CISA's own SSVC assessment says Exploitation "none" (2026-12-10). Third-party proofs of concept that leak `web.config` and keys are public; honeypots report probing (Previdian: 74 attempts from 8 addresses on 2026-12-10 and 11, none on 2026-12-12), but no vendor has confirmed a successful leak. No indicators are published. |
+| Fixed | December 8, 2026 Windows cumulative update (also in the cumulative December 10 out-of-band IIS update, which Microsoft says "provides both sets of fixes") |
+| Exploited | Microsoft: No (still revision 1 on 2026-12-13). Not in CISA KEV (catalog 2026.12.11, still current on 2026-12-13), and CISA's own SSVC assessment says Exploitation "none" (2026-12-10). Third-party proofs of concept that leak `web.config` and keys are public; honeypots report probing (Previdian: 74 attempts from 8 addresses on 2026-12-10 and 11, none on 2026-12-12 or 13), but no vendor has confirmed a successful leak. No indicators are published. |
 
 **How it works.** A request over HTTP/2 or HTTP/3 with two byte ranges, the first starting at the end of the
 file, makes HTTP.sys build a multipart 206 reply with one part too many. That part reads past a cached static

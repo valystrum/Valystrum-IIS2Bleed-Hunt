@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-13
+
+### Changed
+- docs/SOURCES.md: every source rechecked on 2026-12-13. "Last verified" is now 2026-12-13: MSRC still lists
+  CVE-2026-145705 at revision 1 ("Exploited: No") with the same affected products and fixed builds, CISA KEV is
+  still catalog 2026.12.11 without it, and CISA's SSVC assessment is unchanged. MSRC's FAQ for CVE-2026-105519
+  (revision 2.1) now says the cumulative out-of-band update "provides both sets of fixes", which settles that
+  disagreement. New: Siemens SSA-774070 (Siemens products affected through Windows), the SANS ISC diary, five
+  cross-checks and the baric6 hunt kit. MyCERT's advisory, whose title in search results claims active exploitation
+  of IIS2Bleed, is listed as unverified (HTTP 403). Updated: the HoneyLabs and Previdian figures, and the lists of
+  sources not used or not readable.
+- docs/IOCS.md and README: the recheck date, the MSRC FAQ on the out-of-band update, and a note that products
+  installed on an affected Windows (Siemens SSA-774070) are exposed through it. No change to the checks.
+
 ## [1.3.2] - 2026-12-13
 
 ### Added
