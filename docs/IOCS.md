@@ -1,7 +1,7 @@
 # Detection patterns: CVE-2026-145705 (IIS2Bleed)
 
 **No vendor has published indicators of compromise (IPs, domains, user agents, hashes) for IIS2Bleed** as of
-2026-12-13 (rechecked for version 1.3.3: MSRC still revision 1, "Exploited: No", it is not in CISA KEV, CISA's own
+2026-12-13 (rechecked for version 1.3.4: MSRC still revision 1, "Exploited: No", it is not in CISA KEV, CISA's own
 SSVC assessment says Exploitation "none", and the hashes, IPs and AES key in community kits all come from NemesIIS
 intrusions). The IPs and hashes that some pages list next to IIS2Bleed belong to NemesIIS (CVE-2026-142748);
 use [Valystrum NemesIIS Hunt](https://github.com/valystrum/Valystrum-NemesIIS-Hunt) for those. This page
@@ -72,19 +72,24 @@ Notes:
 - Public tool user agents (`iis2bleed-poc/1.0`, `iis2bleed-audit/2.0`, `python-httpx`) are not checked: the only
   source is a summary of the code (PT), not a first-hand vendor list.
 - Some public tools add a new query string to every request for the vehicle file, so that the kernel URI cache
-  does not answer it (Hann1bl3L3ct3r and kasem545 READMEs; kasem545 shows `?i2b=<n>`). The burst condition of
-  I2B-LOG-004 groups by `cs-uri-stem` and ignores `cs-uri-query`, so a changing query string does not split a
-  burst. The parameter name is one tool's choice and is not checked (trust rule 3 in [SOURCES.md](SOURCES.md)).
+  does not answer it (Hann1bl3L3ct3r and kasem545 READMEs; kasem545 shows `?i2b=<n>`; Splunk's generated
+  dataset, below, shows `probe=<n>` and `r=<n>`). The burst condition of I2B-LOG-004 groups by `cs-uri-stem` and
+  ignores `cs-uri-query`, so a changing query string does not split a burst. The parameter names are each tool's
+  choice and are not checked (trust rule 3 in [SOURCES.md](SOURCES.md)).
+- Splunk's generated IIS2Bleed dataset (splunk/attack_data, 2026-12-10) has the staging requests (`GET /WEB~1.CON`
+  twice, 404 with Win32 0) but no 206: every request is logged as `HTTP/1.1`, the vehicle requests are answered
+  200, and the POST that follows is answered 500. Nothing in it shows an over-read, so the script reports it as
+  staging only (I2B-LOG-003, Medium); a test replays it.
 
 ## Network (proxy, WAF, IDS): not checked by the script
 
 | Pattern | Context | Source |
 |---|---|---|
-| `Range: bytes=<size>-,<n>-` over HTTP/2 or HTTP/3 to a static file | The trigger | EQ, EL, LU; ionsec Suricata sid 1006701 / 1006702; PenTestIT Suricata 9145706 (HTTP/2 Range with an open-ended later range); ET Open 2072942 (HTTP/2 Range whose last range is open-ended) and 2072943 (any HTTP/2 multi-range, broad), 2026-12-09; Cloudflare WAF managed and free rules (Block, logic not published); Akamai Rapid Rule 3000994 (named only by Precursor, not confirmed at Akamai). A community FortiGate custom signature (Scorp10N, attack_id 9111, not a FortiGuard signature) matches any comma in `Range` |
+| `Range: bytes=<size>-,<n>-` over HTTP/2 or HTTP/3 to a static file | The trigger | EQ, EL, LU; ionsec Suricata sid 1006701 / 1006702; PenTestIT Suricata 9145706 (HTTP/2 Range with an open-ended later range); ET Open 2072942 (HTTP/2 Range whose last range is open-ended) and 2072943 (any HTTP/2 multi-range, broad), 2026-12-09; Cloudflare WAF managed and free rules (Block, logic not published); Akamai Rapid Rule 3000994 "HTTP/2 http.sys Range Over-read Attack Detected (CVE-2026-145705)" (Akamai, 2026-12-11; logic not published). A community FortiGate custom signature (Scorp10N, attack_id 9111, not a FortiGuard signature) matches any comma in `Range` |
 | A request for an 8.3 short name ending in `.CON` | A staging request | PenTestIT Suricata 9145705 (also as Sigma); ET Open 2072941 (`/WEB~1.` then `CON` or `*`) |
 | A multipart 206 whose part reads `Content-Range: bytes N-(N-2)/size` (end below start), or `bytes 0-18446744073709551614/` | The leaking reply; only visible where TLS is terminated | EQ, KS, TA (Snort 3 SID 1:301788, server to client); PenTestIT Suricata 9145707 (Lua: a part whose end is below its start or past the file size); Zeek package initconf/iis2bleed (`HTTP_non_positive_content_range`) |
 | Two `GET` of one static file, two `GET /WEB~1.CON` (404), then one ranged `GET` over HTTP/2, then a `POST` to an `.aspx` page | The researchers' primed chain | EQ, LU |
-| An exploit attempt against IIS2Bleed or NemesIIS (what it matches is not published) | Fortinet: "The signature IDs 63842 and 64189 are available to detect exploit attempts targeting CVE-2026-142748 and CVE-2026-145705". An alert on one of them from the client of a log pair corroborates the pair; the signature pages could not be read, so which CVE fired needs the alert itself | FortiGuard threat signal 6691 (2026-12-09) |
+| An exploit attempt against IIS2Bleed or NemesIIS (what it matches is not published) | Fortinet: "The signature IDs 63842 and 64189 are available to detect exploit attempts targeting CVE-2026-142748 and CVE-2026-145705". Trend Micro Deep Security rule 1012870 "Microsoft Windows HTTP.sys Out-of-Bounds Read Vulnerability (CVE-2026-145705)" names this CVE only. An alert from the client of a log pair corroborates the pair; the Fortinet signature pages could not be read, so which CVE fired needs the alert itself | FortiGuard threat signal 6691 (2026-12-09); Trend Micro rule update 26-094 (2026-12-10) |
 
 Vulnerability scanners: Tenable's six plugins for CVE-2026-145705 (395728, 395732, 395734, 395735, 395736, 395739)
 are local patch checks that send nothing to the web server. Its direct check "iis2bleed DC" (pipeline 240221) was

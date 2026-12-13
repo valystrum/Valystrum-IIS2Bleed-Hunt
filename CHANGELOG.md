@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.3.4] - 2026-12-13
+
+### Added
+- A test that replays Splunk's generated IIS2Bleed dataset (splunk/attack_data, 2026-12-10): staging requests
+  followed by 200 replies over HTTP/1.1 and no 206. The script reports it as staging only (I2B-LOG-003, Medium),
+  not as a pair.
+- `CONNEC~1.CON`, `APPSET~1.CON` and `MACHIN~1.CON` in the protected short-name tests (named by the Velociraptor
+  NemesIIS artifact and a public PoC README). The script already matched them.
+
+### Changed
+- docs/IOCS.md: Akamai Rapid Rule 3000994 is now confirmed by Akamai's own post (2026-12-11) and listed by its
+  full name. New in the network table: Trend Micro Deep Security rule 1012870 for CVE-2026-145705 (rule update
+  26-094, 2026-12-10). Notes on Splunk's dataset and its cache-busting query strings.
+- docs/SOURCES.md: rechecked later on 2026-12-13 (MSRC, CISA KEV and Previdian unchanged). New: Akamai, Trend
+  Micro, Splunk's dataset (it shows no over-read, which is why the 200-then-500 branch of its draft rule stays
+  unused), the Velociraptor artifact, three cross-checks and the ACSC alert's scope. Microsoft's Defender guidance
+  of 2026-12-11 does not cover CVE-2026-145705; its `IISMemLeak` and `IISLeak` detections belong to
+  CVE-2026-105519. The Velociraptor artifact's statement on event 1316 is added to that disagreement.
+
 ## [1.3.3] - 2026-12-13
 
 ### Changed
