@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-14
+
+### Added
+- I2B-COV-018 (coverage gap, exit code 3): IIS logging settings in `applicationHost.config` that keep the staging
+  404 or the 206 reply out of the log files the script reads. It reports `httpLogging` `dontLog="true"` (no reply
+  below 400 is logged) and `selectiveLogging` `LogSuccessful` or `LogError`, at server level or in a `<location>`
+  section; per site (a site's setting overrides `siteDefaults`) logging turned off, a format other than W3C, and a
+  W3C log sent to ETW only; and central binary logging or central W3C logging turned off. Sources: Microsoft's
+  documentation of `httpLogging`, `logFile` and `log`; Yamato Security's WELA gives the same advice. The script
+  does not change IIS.
+- The central W3C log folder (`centralW3CLogFile`) is now read along with the site log folders.
+- Tests for each setting, for a site that overrides `siteDefaults`, and for the default configuration (no gap).
+
+### Changed
+- README and docs/IOCS.md: Health-ISAC relays a member's report of exploitation of CVE-2026-145705 (2026-12-11),
+  and Etherscan reports exploitation of some of its servers in the context of NemesIIS and IIS2Bleed
+  (2026-12-14). Neither gives technical detail or indicators, and Microsoft and CISA KEV still do not list the CVE
+  as exploited. The README's logging advice now covers the settings behind I2B-COV-018.
+- docs/SOURCES.md: rechecked on 2026-12-14 (MSRC, CISA KEV, the SSVC assessment, Elastic, ET Open and the Splunk
+  pull request unchanged). New: Health-ISAC, Etherscan, Microsoft's logging documentation, Yamato Security's
+  Kumade rules and WELA, Arkime's sample detections and the open SigmaHQ pull request (its `Range` regex allows
+  no comma, so it misses the published trigger). NCSC-NL's advisory could not be read; two community repositories
+  are listed as not used.
+
 ## [1.3.4] - 2026-12-13
 
 ### Added

@@ -1127,6 +1127,58 @@ Describe 'Telemetry coverage (I2B-COV-001 to 014)' {
     }
 }
 
+Describe 'IIS logging settings that hide the pattern (I2B-COV-018)' {
+    BeforeAll {
+        # Microsoft Learn: system.webServer/httpLogging, sites/site/logFile and system.applicationHost/log.
+        function Get-Gap([string]$Server = '', [string]$Sites = '', [string]$Log = '', [string]$Location = '') {
+            @(Get-IisLogSettingGap ([xml]"<configuration><system.applicationHost>$Log<sites>$Sites</sites></system.applicationHost><system.webServer>$Server</system.webServer>$Location</configuration>"))
+        }
+        $script:Site = '<site name="Shop" id="1"><application path="/"><virtualDirectory path="/" physicalPath="C:\shop" /></application></site>'
+    }
+    It 'finds nothing in a default configuration' {
+        (Get-Gap -Server '<httpLogging dontLog="false" selectiveLogging="LogAll" />' -Sites ('<siteDefaults><logFile logFormat="W3C" logTargetW3C="File" /></siteDefaults>' + $Site)).Count | Should -Be 0
+        @(Get-IisLogSettingGap $null).Count | Should -Be 0
+    }
+    It 'reports <Setting> as hiding the <Hidden>' -ForEach @(
+        @{ Setting = 'dontLog="true"'; Hidden = '206 replies' }
+        @{ Setting = 'selectiveLogging="LogSuccessful"'; Hidden = '404 staging requests' }
+        @{ Setting = 'selectiveLogging="LogError"'; Hidden = '206 replies' }
+    ) {
+        $g = @(Get-Gap -Server "<httpLogging $Setting />" -Sites $Site)
+        $g.Count | Should -Be 1
+        $g[0] | Should -Match ('^server: .*' + [regex]::Escape($Setting) + '.*' + [regex]::Escape($Hidden))
+    }
+    It 'reads httpLogging in a <location> for one site' {
+        $g = @(Get-Gap -Sites $Site -Location '<location path="Shop"><system.webServer><httpLogging selectiveLogging="LogError" /></system.webServer></location>')
+        $g.Count | Should -Be 1
+        $g[0] | Should -Match "^location 'Shop':"
+    }
+    It 'takes a site attribute over siteDefaults: <Case>' -ForEach @(
+        @{ Case = 'logging off by default'; Defaults = '<logFile enabled="false" />'; Own = ''; Expect = 'logging is off' }
+        @{ Case = 'turned on again for the site'; Defaults = '<logFile enabled="false" />'; Own = '<logFile enabled="true" />'; Expect = $null }
+        @{ Case = 'ETW only'; Defaults = ''; Own = '<logFile logTargetW3C="ETW" />'; Expect = 'ETW only' }
+        @{ Case = 'file and ETW'; Defaults = ''; Own = '<logFile logTargetW3C="File,ETW" />'; Expect = $null }
+        @{ Case = 'IIS log format'; Defaults = '<logFile logFormat="IIS" />'; Own = ''; Expect = 'reads W3C logs only' }
+    ) {
+        $g = @(Get-Gap -Sites ("<siteDefaults>$Defaults</siteDefaults>" + ($Site -replace '<application', "$Own<application")))
+        if ($Expect) { $g.Count | Should -Be 1; $g[0] | Should -Match "^site 'Shop': .*$Expect" } else { $g.Count | Should -Be 0 }
+    }
+    It 'reports central binary logging once and skips the per-site settings it replaces' {
+        $g = @(Get-Gap -Log '<log centralLogFileMode="CentralBinary" />' -Sites ('<siteDefaults><logFile enabled="false" /></siteDefaults>' + $Site))
+        $g.Count | Should -Be 1
+        $g[0] | Should -Match 'CentralBinary'
+    }
+    It 'reports central W3C logging only when it is turned off' {
+        @(Get-Gap -Log '<log centralLogFileMode="CentralW3C"><centralW3CLogFile enabled="false" /></log>' -Sites $Site)[0] | Should -Match 'central W3C logging is turned off'
+        (Get-Gap -Log '<log centralLogFileMode="CentralW3C"><centralW3CLogFile directory="D:\logs" /></log>' -Sites $Site).Count | Should -Be 0
+    }
+    It 'scans the central W3C log folder and counts these gaps in the summary and exit code' {
+        $Source | Should -Match ([regex]::Escape("//sites//logFile | //system.applicationHost/log/centralW3CLogFile"))
+        $Source | Should -Match ([regex]::Escape('if ($coreGaps -or $unreadableLogs -or $logSettingGaps)'))
+        $Source | Should -Match "Add-Finding 'IIS logging settings' 'Info' .*-EvidenceType CoverageGap -RuleId I2B-COV-018"
+    }
+}
+
 Describe 'Rule IDs, redaction and CSV safety' {
     It 'gives every Add-Finding call a rule ID' {
         $calls = @([regex]::Matches($Source, '(?m)^.*\bAdd-Finding\s+[''$].*$') | ForEach-Object { $_.Value })

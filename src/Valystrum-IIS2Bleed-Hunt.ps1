@@ -50,7 +50,7 @@
 
 .NOTES
     Product:   Valystrum IIS2Bleed Hunt
-    Version:   1.3.4
+    Version:   1.4.0
     Copyright: (c) 2026 Valystrum and contributors
     License:   MIT (see LICENSE)
     Project:   valystrum-iis2bleed-hunt - contributions welcome, see CONTRIBUTING.md
@@ -532,6 +532,45 @@ function Get-IisSiteMap($Cfg) {
     }
     $map
 }
+# IIS logging settings in applicationHost.config that keep the staging 404 or the 206 reply out of the W3C log files the hunt reads
+# (I2B-COV-018). Microsoft Learn: httpLogging (dontLog, selectiveLogging), sites/site/logFile, system.applicationHost/log.
+# shortcut: httpLogging set in a site's own web.config is not read, only applicationHost.config (server level and <location>).
+function Get-IisLogSettingGap($Cfg) {
+    if (-not $Cfg) { return }
+    $hl = @(@{ Scope = 'server'; Node = $Cfg.SelectSingleNode('/configuration/system.webServer/httpLogging') }) +
+        @(foreach ($loc in $Cfg.SelectNodes('/configuration/location')) {
+            @{ Scope = $(if ($loc.GetAttribute('path')) { "location '$($loc.GetAttribute('path'))'" } else { 'location (all sites)' }); Node = $loc.SelectSingleNode('system.webServer/httpLogging') }
+        })
+    foreach ($h in $hl) {
+        if (-not $h.Node) { continue }
+        if ($h.Node.GetAttribute('dontLog') -eq 'true') { "$($h.Scope): httpLogging dontLog=""true"" leaves out every reply below 400, so the 206 replies are not logged; set dontLog to false" }
+        switch ($h.Node.GetAttribute('selectiveLogging')) {
+            'LogSuccessful' { "$($h.Scope): httpLogging selectiveLogging=""LogSuccessful"" logs only status 100-399, so the 404 staging requests are not logged; set it to LogAll" }
+            'LogError' { "$($h.Scope): httpLogging selectiveLogging=""LogError"" logs only status 400-999, so the 206 replies are not logged; set it to LogAll" }
+        }
+    }
+    $log = $Cfg.SelectSingleNode('/configuration/system.applicationHost/log')
+    $mode = if ($log) { $log.GetAttribute('centralLogFileMode') } else { '' }
+    # Central logging replaces the per-site log files, so their settings do not apply.
+    if ($mode -eq 'CentralBinary') { return 'server: centralLogFileMode="CentralBinary" writes one binary log this script cannot read; use site or central W3C logging' }
+    if ($mode -eq 'CentralW3C') {
+        $cw = $log.SelectSingleNode('centralW3CLogFile')
+        if ($cw -and $cw.GetAttribute('enabled') -eq 'false') { 'server: central W3C logging is turned off (centralW3CLogFile enabled="false"); turn it on' }
+        return
+    }
+    $def = $Cfg.SelectSingleNode('/configuration/system.applicationHost/sites/siteDefaults/logFile')
+    foreach ($s in $Cfg.SelectNodes('/configuration/system.applicationHost/sites/site')) {
+        $lf = $s.SelectSingleNode('logFile')
+        # A site attribute overrides the same attribute in siteDefaults.
+        $attr = { param($n) $v = if ($lf) { $lf.GetAttribute($n) }; if (-not $v -and $def) { $v = $def.GetAttribute($n) }; "$v" }
+        $name = "site '$($s.GetAttribute('name'))'"
+        if ((& $attr 'enabled') -eq 'false') { "${name}: logging is off (logFile enabled=""false""); turn it on" }
+        $fmt = & $attr 'logFormat'
+        if ($fmt -and $fmt -ne 'W3C') { "${name}: logFormat=""$fmt""; this script reads W3C logs only, switch the site to W3C" }
+        $target = & $attr 'logTargetW3C'
+        if ($target -and $target -notmatch 'File') { "${name}: logTargetW3C=""$target"" sends the log to ETW only and writes no log file; add File" }
+    }
+}
 # Physical file behind a logged request (site from s-sitename or the W3SVC<id> log folder). Never resolves "..", ":", backslashes or wildcards.
 function Resolve-LogUriPath($SiteMap, $r) {
     $id = if ("$($r.SiteId)" -match '(\d+)$') { $Matches[1] } elseif ("$($r.File)" -match '\\W3SVC(\d+)\\') { $Matches[1] } else { $null }
@@ -862,7 +901,7 @@ function Get-EvtData($Evt) {
 # powershell.exe -File passes "a,b" as one string, so entries are also split on commas.
 $TrustedNets = @(foreach ($t in @($TrustedProxy | ForEach-Object { "$_" -split '[,\s]+' } | Where-Object { $_ })) { $n = ConvertTo-IpNet $t; if (-not $n) { throw "-TrustedProxy: '$t' is not an IP address or CIDR range (a /0 range is refused)." }; $n })
 
-Write-Host "Valystrum IIS2Bleed Hunt v1.3.4 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
+Write-Host "Valystrum IIS2Bleed Hunt v1.4.0 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
 Write-Host "IIS2Bleed (CVE-2026-145705) hunt on $env:COMPUTERNAME - window $($Since.ToString('yyyy-MM-dd')) to now" -ForegroundColor Cyan
 
 # ================================================================= 1. Patch status
@@ -1020,13 +1059,15 @@ Add-Finding 'web.config' 'Info' "$($leakFiles.Count) config or backup file(s) ch
 Write-Section '4. IIS logs (staging request then range reply, tool traces)'
 $logDirs = New-Object System.Collections.Generic.List[string]
 $logDirs.Add("$env:SystemDrive\inetpub\logs\LogFiles")
-if ($cfg) { foreach ($lf in $cfg.SelectNodes('//sites//logFile')) { if ($lf.directory) { $logDirs.Add([Environment]::ExpandEnvironmentVariables($lf.directory)) } } }
+if ($cfg) { foreach ($lf in $cfg.SelectNodes('//sites//logFile | //system.applicationHost/log/centralW3CLogFile')) { if ($lf.directory) { $logDirs.Add([Environment]::ExpandEnvironmentVariables($lf.directory)) } } }
 $logDirs = @($logDirs | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Sort-Object -Unique)
 $logFiles = @(foreach ($ld in $logDirs) { Get-ChildItem -LiteralPath $ld -Recurse -File -Filter *.log -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $Since } }) | Sort-Object FullName -Unique
 Add-Finding 'Logs scanned' 'Info' "$($logFiles.Count) IIS log file(s) in: $($logDirs -join '; ')" -RuleId I2B-COV-015
 # A log held open without read sharing (backup or AV) would otherwise look like an empty one.
 $unreadableLogs = @($logFiles | Where-Object { try { [IO.File]::Open($_.FullName, 'Open', 'Read', 'ReadWrite').Dispose(); $false } catch { $true } })
 if ($unreadableLogs) { Add-Finding 'IIS log coverage' 'Info' "$($unreadableLogs.Count) log file(s) could not be opened, first: $($unreadableLogs[0].FullName)" -EvidenceType CoverageGap -RuleId I2B-COV-015 }
+$logSettingGaps = @(Get-IisLogSettingGap $cfg)
+foreach ($g in $logSettingGaps) { Add-Finding 'IIS logging settings' 'Info' "$g. The pattern cannot be seen in what is not logged: a coverage gap, not a negative finding. This script does not change IIS." -EvidenceType CoverageGap -RuleId I2B-COV-018 }
 $seenFields = @{}
 $siteMap = Get-IisSiteMap $cfg
 $sizeCache = @{}
@@ -1182,8 +1223,9 @@ if ($unreadableLogs) { $gaps += "$($unreadableLogs.Count) IIS log file(s) could 
 # Missing core telemetry is a gap (exit code 3 when nothing else is found), never a clean result. Range, sc-bytes and the like are not core.
 $coreGaps = @($coverage | Where-Object { $_.Core -and -not $_.Ok } | ForEach-Object { $_.Name })
 if ($coreGaps) { $gaps += "not available: $($coreGaps -join ', ')" }
+if ($logSettingGaps) { $gaps += "$($logSettingGaps.Count) IIS logging setting(s) leave out the staging request or the range reply (I2B-COV-018)" }
 if ($gaps) { Write-Host ('Coverage gaps: ' + ($gaps -join '; ') + '. Findings may be missing.') -ForegroundColor Yellow }
-if ($coreGaps -or $unreadableLogs) { Write-Host 'With this telemetry the hunt could not reliably establish whether exploitation occurred. Missing data is not a negative finding.' -ForegroundColor Yellow }
+if ($coreGaps -or $unreadableLogs -or $logSettingGaps) { Write-Host 'With this telemetry the hunt could not reliably establish whether exploitation occurred. Missing data is not a negative finding.' -ForegroundColor Yellow }
 if ($rotate.Count) { Write-Host ("Explicit machine keys on this server (rotate them if it was reachable over HTTP/2 or HTTP/3 without the fix):`n  " + (($rotate | Sort-Object -Unique) -join "`n  ")) -ForegroundColor Yellow }
 if ($cnt.High) {
     Write-Host @'
