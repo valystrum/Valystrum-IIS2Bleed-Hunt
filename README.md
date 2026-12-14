@@ -7,7 +7,7 @@ out-of-bounds read over HTTP/2 and HTTP/3 that can leak an IIS `web.config`, inc
 The script checks a Windows IIS server for whether it is exposed, which secrets the published routes can
 leak, and the traces an attack leaves: a staging request followed by a 206 in the IIS logs, HTTP.sys crash
 bugchecks, ViewState payloads and processes started by `w3wp.exe`. It uses Microsoft's fixed builds and the
-detection guidance of the researchers, Kudelski, Elastic and others (December 8–13, 2026; the full list is
+detection guidance of the researchers, Kudelski, Elastic and others (December 8–14, 2026; the full list is
 in [docs/SOURCES.md](docs/SOURCES.md)). It changes nothing on the server. Its only output is a CSV report.
 
 [![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
@@ -26,7 +26,7 @@ Open source under the MIT License. Contributions are welcome: see [CONTRIBUTING.
 | Affected | HTTP.sys on Windows Server 2019, 2022, 2025, Windows 10 1809 / 21H2 / 22H2, Windows 11 24H2 to 26H2 and 26H1, when HTTP/2 or HTTP/3 is on (HTTP/2 is on by default for HTTPS on IIS 10). Products installed on these Windows versions are exposed through it: Siemens, for example, lists Desigo CC, SiPass, SIPORT and Siveillance Video (SSA-774070); the Windows update fixes them. |
 | No fix listed | Windows Server 2016, Windows 11 23H2 and older releases: Microsoft lists no row, and Truesec says they cannot be cleared. |
 | Fixed | December 8, 2026 Windows cumulative update (also in the cumulative December 10 out-of-band IIS update, which Microsoft says "provides both sets of fixes") |
-| Exploited | Microsoft: No (still revision 1 on 2026-12-13). Not in CISA KEV (catalog 2026.12.11, still current on 2026-12-13), and CISA's own SSVC assessment says Exploitation "none" (2026-12-10). Third-party proofs of concept that leak `web.config` and keys are public; honeypots report probing (Previdian: 74 attempts from 8 addresses on 2026-12-10 and 11, none on 2026-12-12 or 13), but no vendor has confirmed a successful leak. No indicators are published. |
+| Exploited | Microsoft: No (still revision 1 on 2026-12-14). Not in CISA KEV (catalog 2026.12.11, still current on 2026-12-14), and CISA's own SSVC assessment says Exploitation "none" (2026-12-10). Health-ISAC relays "a member report of active exploitation" (alert of 2026-12-11), and Etherscan reports "instances of exploitation on some of our servers" in the context of NemesIIS and IIS2Bleed without saying which flaw was used (2026-12-14); neither gives technical detail. Third-party proofs of concept that leak `web.config` and keys are public; honeypots report probing (Previdian: 74 attempts from 8 addresses on 2026-12-10 and 11, none on 2026-12-12 or 13), but no vendor has confirmed a successful leak. No indicators are published. |
 
 **How it works.** A request over HTTP/2 or HTTP/3 with two byte ranges, the first starting at the end of the
 file, makes HTTP.sys build a multipart 206 reply with one part too many. That part reads past a cached static
@@ -58,7 +58,7 @@ rotate explicit machine keys and connection-string passwords on any server that 
 | 4 | IIS logs | A staging request (protected short name answered 404, or a split config / backup answered 404.7 / 404.3) followed by a 206 to the same client **on the same site**: within 30 s (I2B-LOG-001) or within 10 minutes (I2B-LOG-002), with any POST to an `.aspx` page after it; short-name probes (I2B-LOG-003); suspicious range responses with each condition listed: Win32 status 998, more bytes than the file and its ranges can hold, bursts of 206 for one small static file (I2B-LOG-004); a logged `Range` header with the trigger shape and the offsets swept (I2B-LOG-005); a reply logged at most 2 s before its staging request, as IIS logs requests when they complete (I2B-LOG-006); the audit-check `Range` shape with the first range before the second (I2B-LOG-007). Whether clients reach the server over HTTP/2 or HTTP/3 at all (I2B-EXP-004) |
 | 5 | Crashes | System events 1001 and Kernel-Power 41, and kernel dumps, with bugcheck 0x3B or 0x12E (the HTTP.sys crash path). The code is read from the event data, so localized servers are covered |
 | 6 | Use of a leaked key | ViewState events (1316): payloads that decode to a gadget type or an embedded assembly (High), command words and the failure reason (Medium); processes started by `w3wp.exe` (4688, Sysmon, running); new or changed pages, and other changed code or config files per folder |
-| 7 | Chain and coverage | Ties step 4 to step 6 by time: leak, then a ViewState event, a `w3wp.exe` child or a new page (I2B-CHAIN-001); post-exploitation traces without request evidence are not attributed to IIS2Bleed (I2B-CHAIN-002). Lists which telemetry was available (I2B-COV-001 to 014) |
+| 7 | Chain and coverage | Ties step 4 to step 6 by time: leak, then a ViewState event, a `w3wp.exe` child or a new page (I2B-CHAIN-001); post-exploitation traces without request evidence are not attributed to IIS2Bleed (I2B-CHAIN-002). Lists which telemetry was available (I2B-COV-001 to 014) and IIS logging settings that keep the staging 404 or the 206 reply out of the log files (I2B-COV-018) |
 
 The detection patterns are in [docs/IOCS.md](docs/IOCS.md). **Where every check comes from, how it was
 checked, and where the sources disagree is in [docs/SOURCES.md](docs/SOURCES.md).**
@@ -76,6 +76,11 @@ Optional, but it improves coverage if it was enabled **before** the attack: the 
 `X-Forwarded-For` (used only with `-TrustedProxy`); process creation auditing (4688) or Sysmon. The report
 lists which of these it had (Telemetry coverage rows). A missing source is a coverage gap, never a negative
 finding.
+
+Both halves of the pattern must reach the log: keep `httpLogging` at `selectiveLogging="LogAll"` with
+`dontLog="false"` (the defaults), and log each site in W3C format to a file (`logTargetW3C` includes `File`),
+or use central W3C logging. The script reports a setting in `applicationHost.config` that leaves out the 404
+or the 206 as a coverage gap (I2B-COV-018). It does not change the setting.
 
 To log the `Range` header (the script does not change IIS): in IIS Manager, select the site, open
 **Logging > Select Fields > Add Field**, and add a field named `Range` with source type **Request Header** and
@@ -224,8 +229,8 @@ An indicator outranks exposure, and exposure outranks a coverage gap. Without `-
 src/Valystrum-IIS2Bleed-Hunt.ps1   the hunt script
 tests/Hunt.Tests.ps1               Pester tests (build map, patterns, config parsing, IIS log hunt and correlation
                                    windows, Range parser, proxy identity, key conclusions, chain, telemetry coverage,
-                                   ViewState, file-cache limit, a public PoC's request sequence, Splunk's generated
-                                   dataset, redaction, CSV safety, rule IDs)
+                                   IIS logging settings, ViewState, file-cache limit, a public PoC's request sequence,
+                                   Splunk's generated dataset, redaction, CSV safety, rule IDs)
 docs/IOCS.md                       detection patterns, rule IDs, fixed builds and workaround, with sources
 docs/SOURCES.md                    every source, how it was checked, where sources disagree
 .github/workflows/ci.yml           PSScriptAnalyzer + Pester on Windows

@@ -1,9 +1,10 @@
 # Detection patterns: CVE-2026-145705 (IIS2Bleed)
 
 **No vendor has published indicators of compromise (IPs, domains, user agents, hashes) for IIS2Bleed** as of
-2026-12-13 (rechecked for version 1.3.4: MSRC still revision 1, "Exploited: No", it is not in CISA KEV, CISA's own
+2026-12-14 (rechecked for version 1.4.0: MSRC still revision 1, "Exploited: No", it is not in CISA KEV, CISA's own
 SSVC assessment says Exploitation "none", and the hashes, IPs and AES key in community kits all come from NemesIIS
-intrusions). The IPs and hashes that some pages list next to IIS2Bleed belong to NemesIIS (CVE-2026-142748);
+intrusions). Health-ISAC relays a member's report of exploitation, and Etherscan reports exploitation of some of
+its servers in the context of NemesIIS and IIS2Bleed; neither publishes technical detail or indicators. The IPs and hashes that some pages list next to IIS2Bleed belong to NemesIIS (CVE-2026-142748);
 use [Valystrum NemesIIS Hunt](https://github.com/valystrum/Valystrum-NemesIIS-Hunt) for those. This page
 lists the behaviour patterns the script uses instead.
 
@@ -76,6 +77,14 @@ Notes:
   dataset, below, shows `probe=<n>` and `r=<n>`). The burst condition of I2B-LOG-004 groups by `cs-uri-stem` and
   ignores `cs-uri-query`, so a changing query string does not split a burst. The parameter names are each tool's
   choice and are not checked (trust rule 3 in [SOURCES.md](SOURCES.md)).
+- A pair needs both halves in the log. IIS can leave one out by configuration (MD), and the script reports each
+  such setting in `applicationHost.config` as a coverage gap (I2B-COV-018): `httpLogging dontLog="true"` (no
+  reply below 400 is logged, so no 206), `selectiveLogging="LogSuccessful"` (only 100-399, so no 404 staging
+  request) or `"LogError"` (only 400-999, so no 206); a site with `logFile enabled="false"`, a format other than
+  W3C, or `logTargetW3C` without `File` (ETW only); central binary logging, which it cannot read, or central
+  W3C logging turned off. It also reads the central W3C log folder. `httpLogging` set in a site's own `web.config`
+  is not read. Yamato Security's WELA gives the same advice: "Use `selectiveLogging=LogAll` to retain both the
+  404 and 206".
 - Splunk's generated IIS2Bleed dataset (splunk/attack_data, 2026-12-10) has the staging requests (`GET /WEB~1.CON`
   twice, 404 with Win32 0) but no 206: every request is logged as `HTTP/1.1`, the vehicle requests are answered
   200, and the POST that follows is answered 500. Nothing in it shows an over-read, so the script reports it as
@@ -231,7 +240,8 @@ IIS2Bleed, and this repository does not keep a speculative list.
 | I2B-COV-015 | Logs scanned, IIS log coverage | Log files found; files that could not be opened |
 | I2B-COV-016 | IIS log coverage | More candidate lines than the script analyses |
 | I2B-COV-017 | IIS log coverage | More staging clients than the script pairs |
+| I2B-COV-018 | IIS logging settings | A setting in `applicationHost.config` that keeps the staging 404 or the 206 reply out of the log files (core) |
 
-A missing core source (marked core) is a coverage gap: with no indicator it sets exit code 3, and the summary says
-the hunt could not reliably establish whether exploitation occurred. A missing optional source is listed but is
+A missing core source (marked core) or an I2B-COV-018 setting is a coverage gap: with no indicator it sets exit
+code 3, and the summary says the hunt could not reliably establish whether exploitation occurred. A missing optional source is listed but is
 never a negative finding.
