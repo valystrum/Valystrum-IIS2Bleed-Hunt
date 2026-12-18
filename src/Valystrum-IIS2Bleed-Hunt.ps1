@@ -50,15 +50,17 @@
 
 .NOTES
     Product:   Valystrum IIS2Bleed Hunt
-    Version:   1.4.0
+    Version:   1.5.0
     Copyright: (c) 2026 Valystrum and contributors
     License:   MIT (see LICENSE)
     Project:   valystrum-iis2bleed-hunt - contributions welcome, see CONTRIBUTING.md
     Sources:   Microsoft MSRC, Equixly / HWG Sababa (iis2bleed.com), Kudelski, Elastic and others. See docs/SOURCES.md.
     Severity: High = the published exploitation pattern or a strong post-exploitation artifact; investigate urgently
               (high-urgency, not proof). Medium = suspicious, needs review. Info = context.
-    No vendor has published indicators (IPs, hashes) for IIS2Bleed. The log hunt needs the default IIS fields
-    sc-status, sc-substatus and sc-win32-status, and a leak that already happened leaves little trace on disk.
+    Exploited in the wild (MSRC revision 1.1 and CISA KEV, 2026-12-16). The few published indicators (Lupovis, CISA,
+    HoneyLabs: a tool user agent, four addresses, a query parameter, host artefacts) are checked as I2B-IOC rules. The
+    log hunt needs the default IIS fields sc-status, sc-substatus and sc-win32-status, and a leak that already
+    happened leaves little trace on disk.
 #>
 [CmdletBinding()]
 param(
@@ -262,9 +264,27 @@ $ProtectedShortRx = '(?:~|%7e)\d+\.(?:con(?:fig)?|bak|old|asp|asa|asc|mas|cs|vb)
 $RealNameStageRx = '\.(?:config|bak|old|orig)$'
 # Static file types the public tools use as the over-read vehicle (favicon.ico, logo.png, iisstart.png, robots.txt; 4 KB to 256 KB).
 $VehicleExt = 'png|gif|jpe?g|ico|svg|webp|bmp|css|js|txt|html?|xml|json|woff2?|ttf|eot|map'
+# The default IIS start image: the first vehicle a public IIS2Bleed tool tries (Lupovis 2026-12-17: /_IISSTART.png, /iisstart.png).
+$StartImageRx = '/_?iisstart\.png$'
+# Published IIS2Bleed indicators (I2B-IOC-001 to 004), first-hand lists only; each check rests on one or two sources, so Medium.
+# Lupovis, 2026-12-17, read from two operators' own servers. CISA's hunting rule for incident 261483 (2026-12-16, cisagov/Detection_Rules).
+# HoneyLabs' honeypot log (2026-12-13). 001: the tool's user agent (Lupovis: "Every request carries the user agent iis2bleed-audit/2.0";
+# CISA matches 'iis2bleed'). 002: addresses tied to IIS2Bleed (Lupovis' other addresses are NemesIIS servers, or never reach a target).
+# 003: operator B's per-task query parameter, "i" and the task number with a step label and a Unix time (?i45243=r1_benign_<time>).
+# 004: host artefacts in CISA's rule (step 6).
+$IocAgentRx = 'iis2bleed'
+$IocAddress = @{
+    '172.86.118.64'  = @('Moderate', 'listed by Lupovis as operator A''s working server, the source of its IIS2Bleed probe and sweep (runs between 14 and 16 December 2026)')
+    '85.155.15.3'    = @('Low', 'listed by Lupovis, with lower confidence, as a server that held IIS2Bleed output files (16 December 2026)')
+    '58.151.88.135'  = @('Moderate', 'listed in CISA''s IIS2Bleed hunting rule; HoneyLabs logged it sending the IIS2Bleed sequence on 13 December 2026, 10:28 to 12:28 UTC, and NemesIIS from 12 December')
+    '180.71.194.241' = @('Low', 'listed in CISA''s IIS2Bleed hunting rule (2026-12-16), which does not say what it did')
+}
+$IocQueryRx = '(?:^|&)i\d{3,6}=[a-z0-9_]*_\d{10}(?:&|$)'
+$GsocketRx = '(?<![\w-])(?:gs-netcat|gsocket)(?![\w-])'
 # Line-level prefilter for Select-String (IIS writes cs-uri-stem before sc-status): staging requests, Win32 status 998 (ERROR_NOACCESS),
-# a logged Range value, and 206 responses for vehicle-type files.
-$LogPrefilter = '(?:~|%7e)\d+(?:[./\s]|$)|\.(?:config|bak|old|orig)\s|\s998(?:\s|$)|bytes=\d+-|\.(?:' + $VehicleExt + ')\s.*\s206(?:\s|$)'
+# a logged Range value, 206 responses for vehicle-type files, and the published indicators.
+$LogPrefilter = '(?:~|%7e)\d+(?:[./\s]|$)|\.(?:config|bak|old|orig)\s|\s998(?:\s|$)|bytes=\d+-|\.(?:' + $VehicleExt + ')\s.*\s206(?:\s|$)|' + $IocAgentRx +
+    '|(?<![\d.])(?:' + (($IocAddress.Keys | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(?!\d)|(?:\s|&)i\d{3,6}=\w*_\d{10}(?=[&\s]|$)'
 # A W3C line with cs-version HTTP/2 or HTTP/3: clients reach this server over the protocols the bug needs (IIS writes "HTTP/2", "HTTP/3").
 $Http2LineRx = '\sHTTP/[23](?:\.0)?(?:\s|$)'
 # A private c-ip is usually a reverse proxy or load balancer: every client then shares it.
@@ -472,6 +492,9 @@ function Select-W3CRecord([string[]]$Files, [string]$Pattern, [datetime]$SinceUt
                 BytesSent    = Get-W3CValue $fields $v 'sc-bytes'
                 Version      = Get-W3CValue $fields $v 'cs-version'
                 Range        = $range
+                UserAgent    = Get-W3CValue $fields $v 'cs(User-Agent)'
+                Query        = Get-W3CValue $fields $v 'cs-uri-query'
+                Xff          = $xff
                 File         = $file
                 Where        = "$(Split-Path -Leaf $file):$($m.LineNumber)"
             }
@@ -531,6 +554,20 @@ function Get-IisSiteMap($Cfg) {
         $map[[string]$s.id] = @($list | Sort-Object { $_.Prefix.Length } -Descending)
     }
     $map
+}
+# ASP.NET writes event 1316 (a Failure Audit) through the rule "Failure Audits Default" of the root web.config: EventLogProvider, at most one
+# event a minute (minInterval 00:01:00; Microsoft, healthMonitoring element). A config that turns health monitoring off or drops that rule
+# without another event-log rule for audits leaves step 6 without ViewState events (I2B-COV-019). Returns the reasons found in $Text.
+function Get-HealthMonitoringGap([string]$Text) {
+    if ($Text -notmatch '<healthMonitoring') { return }
+    $x = $null; try { $x = [xml]$Text } catch { return }
+    foreach ($hm in $x.SelectNodes('//system.web/healthMonitoring')) {
+        if ("$($hm.GetAttribute('enabled'))$($hm.GetAttribute('Enabled'))" -eq 'false') { 'healthMonitoring enabled="false" turns off every health event, 1316 included' }
+        $rules = $hm.SelectSingleNode('rules')
+        if (-not $rules -or -not $rules.SelectSingleNode("clear | remove[@name='Failure Audits Default']")) { continue }
+        $logged = @($rules.SelectNodes('add') | Where-Object { $_.GetAttribute('provider') -eq 'EventLogProvider' -and $_.GetAttribute('eventName') -in 'Failure Audits', 'All Audits', 'All Events' }).Count
+        if (-not $logged) { 'healthMonitoring rules remove "Failure Audits Default" (or clear all rules) and add no event-log rule for audits, so 1316 is not written' }
+    }
 }
 # IIS logging settings in applicationHost.config that keep the staging 404 or the 206 reply out of the W3C log files the hunt reads
 # (I2B-COV-018). Microsoft Learn: httpLogging (dontLog, selectiveLogging), sites/site/logFile, system.applicationHost/log.
@@ -609,6 +646,21 @@ function Get-ReplyEvidence($r, [scriptblock]$SizeOf) {
     if ($o) { "the reply sent $($o.Sent) bytes where a correct server sends at most $($o.Expected) of the $($o.Size)-byte file plus headers" }
     if (Test-OverreadRange $r.Range) { "its Range has the trigger shape ($(Get-ShortText $r.Range 80))" }
 }
+# I2B-LOG-008: two or more ranges, one starting at or past the end of the file, other than the open-ended pairs of I2B-LOG-005 / 007.
+# The bug copies the range count before it drops the range it cannot satisfy (Equixly). Lupovis (2026-12-17) saw an operator send
+# bytes=0-15, 999999999- and then a second range starting exactly at the file size; its rule: "a range starts at or beyond the end of the file".
+function Test-PastEndRange($Shape, [long]$Size) {
+    if (-not $Shape -or $Shape.Count -lt 2 -or $Shape.OpenPair -or $Size -lt 0) { return $false }
+    [bool]@($Shape.Ranges | Where-Object { $null -ne $_.Start -and $_.Start -ge $Size }).Count
+}
+# The published indicators a log record matches (I2B-IOC-001 to 003, see $IocAddress): RuleId, Confidence, Text. Addresses are compared
+# as logged (c-ip), as resolved (a trusted proxy's X-Forwarded-For) and as any X-Forwarded-For entry, IPv4-mapped IPv6 included.
+function Get-IocMatch($r) {
+    if ($r.UserAgent -match $IocAgentRx) { [pscustomobject]@{ RuleId = 'I2B-IOC-001'; Confidence = 'High'; Text = "user agent $(Get-ShortText $r.UserAgent 80)" } }
+    $addrs = @(@($r.SourceIp, $r.ClientIp) + @("$($r.Xff)" -split ',' | ForEach-Object { ConvertTo-IpText $_ }) | Where-Object { $_ } | ForEach-Object { $_ -replace '^::ffff:(?=\d)', '' } | Sort-Object -Unique)
+    foreach ($a in $addrs) { if ($IocAddress.ContainsKey($a)) { [pscustomobject]@{ RuleId = 'I2B-IOC-002'; Confidence = $IocAddress[$a][0]; Text = "address $a, $($IocAddress[$a][1])" } } }
+    if ($r.Query -match $IocQueryRx) { [pscustomobject]@{ RuleId = 'I2B-IOC-003'; Confidence = 'Low'; Text = "query string $(Get-ShortText $r.Query 80)" } }
+}
 
 # The IIS2Bleed log hunt. Returns finding rows (New-HuntRow); the caller reports them. Requests are paired per client AND site.
 # $SizeOf (optional): see Get-FileFact. $TrustedNets: parsed -TrustedProxy (see Resolve-ClientIdentity).
@@ -628,12 +680,16 @@ function Get-ReplyEvidence($r, [scriptblock]$SizeOf) {
 #              Low for one condition, Moderate for two or more.
 # I2B-LOG-005  a logged Range value with the trigger shape: High / High, an attempt (exposure scanners send it too); Medium / Moderate
 #              when every such request was HTTP/1.x. Distinct second offsets are listed: the tools sweep them (Elastic: 256, 512, 1024,
-#              2048 on one file). (A tool user agent is not checked: no first-hand vendor list, see SOURCES.md.)
+#              2048 on one file).
 # I2B-LOG-007  a logged Range with two open-ended ranges, the first starting BEFORE the second: not the trigger order, but the shape Lupovis'
 #              audit check sends to a favicon under 4 KB, and that ionsec and ET 2072942 match. Medium / Low: a probe, never a leak on its own.
 # I2B-LOG-006  no pair in order, but a 206 logged at most $SkewSeconds (2 s) BEFORE a caching staging request of the same client and site.
 #              IIS writes a line when the request completes and HTTP/2 runs requests side by side, so the order in the log can flip; Elastic
 #              pairs +/-30 s. One vendor, and not the attack order on its face: Medium, confidence Moderate with reply evidence, else Low.
+# I2B-LOG-008  a logged Range with two or more ranges, one starting at or past the end of the file on disk (Test-PastEndRange). Medium,
+#              Moderate over HTTP/2 or HTTP/3, Low when the protocol is not logged; Info when every such request was HTTP/1.x (scanners
+#              send bytes=0-64,1000000000-1000000064 over HTTP/1.1, Lupovis).
+# I2B-IOC-001 to 003  a published indicator (Get-IocMatch): Medium, confidence per indicator. One row per indicator kind, client and site.
 function Find-Iis2BleedLogHit {
     param([string[]]$Files, [datetime]$SinceUtc, [hashtable]$SeenFields, [scriptblock]$SizeOf, $TrustedNets,
         [int]$WindowSeconds = 600, [int]$StrongSeconds = 30, [int]$SkewSeconds = 2, [int]$MaxRows = 10, [int]$MaxClients = 250, [int]$MaxRecords = 500000,
@@ -763,6 +819,9 @@ function Find-Iis2BleedLogHit {
         if ($f -and $f.Length -ge 0 -and ($f.Length -lt 4KB -or $f.Length -gt $MaxCachedBytes)) { continue }
         & $note $t[0] "$max partial responses for $(Get-ShortText $t[0].UriStem 200) within 60 s ($($t.Count) in total), first [$(Format-LogRecord $t[0])]; the public tools sweep several ranges over one cached file of 4 KB to $([math]::Round($MaxCachedBytes / 1KB)) KB, browsers rarely ask for parts of small files"
     }
+    foreach ($g in @($loose | Where-Object { $_.ClientIp -and $_.Status -eq '206' -and $_.UriStem -match $StartImageRx } | Group-Object { Get-ContextKey $_ })) {
+        & $note $g.Group[0] "$($g.Count) partial response(s) for the default IIS start image, first [$(Format-LogRecord $g.Group[0])]; it is the first vehicle a public IIS2Bleed tool tries (Lupovis), and browsers do not ask for parts of it"
+    }
     $susp = @($cond.Keys | Sort-Object { $cond[$_].Count } -Descending)
     foreach ($k in @($susp | Select-Object -First $MaxRows)) {
         $c = $cond[$k]; $r0 = $firstOf[$k]; $n = 0
@@ -791,6 +850,30 @@ function Find-Iis2BleedLogHit {
             "$(Get-ClientText $f): $($g.Count) request(s) with two open-ended ranges, the first starting before the second, first [$(Format-LogRecord $f) Range=$(Get-ShortText $f.Range 80)]. Answers (status/win32): $answers. Not the trigger order, but the shape a public audit check sends to a file smaller than its second offset (Lupovis); no browser sends it. A probe: check the answers for Win32 998 and step 5 for a crash." `
             @{ ClientIp = $f.ClientIp; SiteKey = $f.SiteKey; TimeUtc = $f.TimestampUtc }))
     }
+    $pastEnd = @($pass1 | Where-Object { $_.ClientIp -and $_.Range } | Where-Object { $ff = Get-FileFact $_ $SizeOf; $ff -and (Test-PastEndRange (Get-RangeShape $_.Range) $ff.Length) })
+    foreach ($g in @($pastEnd | Group-Object { Get-ContextKey $_ } | Select-Object -First $MaxRows)) {
+        $f = $g.Group[0]
+        $h1 = @($g.Group | Where-Object { "$($_.Version)" -match '^HTTP/1' }).Count -eq $g.Count
+        $answers = (@($g.Group | ForEach-Object { "$($_.Status)$(if ($_.Win32) { '/' + $_.Win32 })" }) | Sort-Object -Unique) -join ', '
+        $sev, $etype, $conf = if ($h1) { 'Info', 'Context', 'Low' } elseif ($f.Version) { 'Medium', 'ExploitationAttempt', 'Moderate' } else { 'Medium', 'ExploitationAttempt', 'Low' }
+        $proto = if ($h1) { ' All were HTTP/1.x, which does not reach the bug (scanners send such ranges over HTTP/1.1).' } elseif (-not $f.Version) { ' Protocol not logged (cs-version).' } else { " Protocol $($f.Version)." }
+        $rows.Add((New-HuntRow 'IIS log: Range header with a range past the end of the file' $sev $etype $conf 'I2B-LOG-008' `
+            "$(Get-ClientText $f): $($g.Count) request(s) with two or more ranges, one starting at or past the end of the file on disk, first [$(Format-LogRecord $f) Range=$(Get-ShortText $f.Range 80)]. Answers (status/win32): $answers.$proto The bug copies the range count before it drops the range it cannot satisfy (Equixly); Lupovis saw an IIS2Bleed operator send bytes=0-15, 999999999- and then a range starting at the file size. An attempt: it does not show memory was returned." `
+            @{ ClientIp = $f.ClientIp; SiteKey = $f.SiteKey; TimeUtc = $f.TimestampUtc }))
+    }
+    $iocWhy = @{
+        'I2B-IOC-001' = @('IIS log: user agent of a published IIS2Bleed tool', 'Lupovis (2026-12-17) found the user agent iis2bleed-audit/2.0 on every request of an IIS2Bleed tool on an attacker''s server; a user agent that names the bug is reported with it. Authorised scanners can run the same tool. A staging request and a 206 with evidence from the same client (pattern rows above) mean a likely leak.')
+        'I2B-IOC-002' = @('IIS log: request from an address tied to IIS2Bleed', 'Rented servers change hands: compare the time with the dates Lupovis gives before acting on it, and look at what this client asked for.')
+        'I2B-IOC-003' = @('IIS log: query parameter of a published IIS2Bleed operator', 'Lupovis (2026-12-17) saw an IIS2Bleed operator add a parameter made of "i" and its task number, with a step label and a Unix time, to every request (i45243=r1_benign_<time>), which also defeats caches. One operator''s habit: weak on its own.')
+    }
+    $iocHits = @(foreach ($r in $pass1) { foreach ($i in @(Get-IocMatch $r)) { [pscustomobject]@{ R = $r; I = $i } } })
+    foreach ($g in @($iocHits | Group-Object { "$($_.I.RuleId)|$(Get-ContextKey $_.R)" } | Select-Object -First (3 * $MaxRows))) {
+        $f = $g.Group[0]; $r = $f.R
+        $answers = (@($g.Group | ForEach-Object { "$($_.R.Status)$(if ($_.R.Win32) { '/' + $_.R.Win32 })" }) | Sort-Object -Unique) -join ', '
+        $rows.Add((New-HuntRow $iocWhy[$f.I.RuleId][0] 'Medium' 'ExploitationAttempt' $f.I.Confidence $f.I.RuleId `
+            "$(Get-ClientText $r): $($g.Count) request(s) with $($f.I.Text), first [$(Format-LogRecord $r)]. Answers (status/win32): $answers. $($iocWhy[$f.I.RuleId][1])" `
+            @{ ClientIp = $r.ClientIp; SiteKey = $r.SiteKey; TimeUtc = $r.TimestampUtc }))
+    }
     $rows
 }
 
@@ -802,11 +885,11 @@ function Find-Iis2BleedLogHit {
 # $ViewStates: TimeUtc, ClientIp, Strong. $Children: TimeUtc, Name, Shell. $Pages: TimeUtc, Path, Strong.
 function Get-ChainFinding($LogRows, $ViewStates, $Children, $Pages) {
     $vs = @($ViewStates | Where-Object { $_ } | Sort-Object TimeUtc); $ch = @($Children | Where-Object { $_ } | Sort-Object TimeUtc); $pg = @($Pages | Where-Object { $_ } | Sort-Object TimeUtc)
-    $leaks = @($LogRows | Where-Object { $_.RuleId -in 'I2B-LOG-001', 'I2B-LOG-002', 'I2B-LOG-005', 'I2B-LOG-006' -and $_.TimeUtc } | Sort-Object TimeUtc)
+    $leaks = @($LogRows | Where-Object { $_.RuleId -in 'I2B-LOG-001', 'I2B-LOG-002', 'I2B-LOG-005', 'I2B-LOG-006', 'I2B-LOG-008', 'I2B-IOC-001', 'I2B-IOC-002' -and $_.Severity -ne 'Info' -and $_.TimeUtc } | Sort-Object TimeUtc)
     if (-not $leaks.Count) {
         if ($vs.Count + $ch.Count + $pg.Count) {
             New-HuntRow 'Chain: post-exploitation without IIS2Bleed request evidence' 'Info' 'Context' 'Low' 'I2B-CHAIN-002' `
-                "Step 6 found $($vs.Count) ViewState event(s), $($ch.Count) process(es) started by w3wp.exe and $($pg.Count) new or changed page(s), but the IIS logs show no IIS2Bleed request (rules I2B-LOG-001, 002, 005, 006). They are not attributed to IIS2Bleed: NemesIIS (CVE-2026-142748) and other ViewState attacks leave the same traces, and a key can leak in other ways. Missing log fields can also hide the requests (see Telemetry coverage)."
+                "Step 6 found $($vs.Count) ViewState event(s), $($ch.Count) process(es) started by w3wp.exe and $($pg.Count) new or changed page(s), but the IIS logs show no IIS2Bleed request (rules I2B-LOG-001, 002, 005, 006, 008, I2B-IOC-001, 002). They are not attributed to IIS2Bleed: NemesIIS (CVE-2026-142748) and other ViewState attacks leave the same traces, and a key can leak in other ways. Missing log fields can also hide the requests (see Telemetry coverage)."
         }
         return
     }
@@ -815,7 +898,7 @@ function Get-ChainFinding($LogRows, $ViewStates, $Children, $Pages) {
         $v = @($vs | Where-Object { $_.TimeUtc -ge $t }); $same = @($v | Where-Object { $_.ClientIp -and $_.ClientIp -eq $l.ClientIp })
         $c = @($ch | Where-Object { $_.TimeUtc -ge $t }); $p = @($pg | Where-Object { $_.TimeUtc -ge $t })
         if (-not ($v.Count + $c.Count + $p.Count)) { continue }
-        $first = switch ($l.RuleId) { 'I2B-LOG-005' { 'exploit-shaped request, no paired reply' } 'I2B-LOG-006' { 'possible information disclosure, logged out of order' } default { 'suspected information disclosure' } }
+        $first = switch ($l.RuleId) { { $_ -in 'I2B-LOG-005', 'I2B-LOG-008' } { 'exploit-shaped request, no paired reply' } 'I2B-LOG-006' { 'possible information disclosure, logged out of order' } 'I2B-IOC-001' { 'request from a published IIS2Bleed tool' } 'I2B-IOC-002' { 'request from an address tied to IIS2Bleed' } default { 'suspected information disclosure' } }
         $stages = @("$first ($($l.RuleId), $($t.ToString('yyyy-MM-dd HH:mm:ss'))Z, client $($l.ClientIp))")
         if ($v.Count) { $stages += "possible stolen-key reuse: $($v.Count) ViewState event(s) 1316 after it, $($same.Count) from the same client" + $(if (@($v | Where-Object { $_.Strong }).Count) { ', with a deserialization payload' }) }
         if ($c.Count) { $stages += "post-exploitation: $($c.Count) process(es) started by w3wp.exe after it, first $($c[0].Name) at $($c[0].TimeUtc.ToString('yyyy-MM-dd HH:mm:ss'))Z" }
@@ -901,7 +984,7 @@ function Get-EvtData($Evt) {
 # powershell.exe -File passes "a,b" as one string, so entries are also split on commas.
 $TrustedNets = @(foreach ($t in @($TrustedProxy | ForEach-Object { "$_" -split '[,\s]+' } | Where-Object { $_ })) { $n = ConvertTo-IpNet $t; if (-not $n) { throw "-TrustedProxy: '$t' is not an IP address or CIDR range (a /0 range is refused)." }; $n })
 
-Write-Host "Valystrum IIS2Bleed Hunt v1.4.0 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
+Write-Host "Valystrum IIS2Bleed Hunt v1.5.0 - Copyright (c) 2026 Valystrum and contributors - MIT License" -ForegroundColor Cyan
 Write-Host "IIS2Bleed (CVE-2026-145705) hunt on $env:COMPUTERNAME - window $($Since.ToString('yyyy-MM-dd')) to now" -ForegroundColor Cyan
 
 # ================================================================= 1. Patch status
@@ -911,17 +994,19 @@ $osBuild = [int]$os.BuildNumber
 $ubr = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).UBR
 Add-Finding 'Patch' 'Info' "OS: $($os.Caption) build $osBuild.$ubr, last boot $($os.LastBootUpTime)" -RuleId I2B-PATCH-001
 $needUbr = Get-FixedHttpSysRevision $osBuild ($os.ProductType -ne 1)
+# MSRC revision 1.1 and the CISA KEV entry, both 2026-12-16 (docs/SOURCES.md).
+$ExploitedText = 'It is exploited in the wild: Microsoft has "reliable evidence of exploitation" (MSRC revision 1.1) and CISA added it to the KEV catalog, both on 2026-12-16.'
 $patched = $null   # $true at or above the fix, $false below it, $null when Microsoft lists no fix for this build
 if ($needUbr -and $null -ne $ubr) {
     $patched = [int]$ubr -ge $needUbr
     if ($patched) { Add-Finding 'Patch' 'Info' "Windows $osBuild.$ubr is at or above the IIS2Bleed fix ($osBuild.$needUbr, $($FixKBs[$osBuild]); the December 10 out-of-band update also contains it)." -RuleId I2B-PATCH-001 }
-    else { Add-Finding 'Patch' 'High' "Windows $osBuild.$ubr is BELOW the IIS2Bleed fix ($osBuild.$needUbr): install $($FixKBs[$osBuild]) or a later cumulative update (the December 10 out-of-band update also contains it), then restart." -RuleId I2B-PATCH-001 }
+    else { Add-Finding 'Patch' 'High' "Windows $osBuild.$ubr is BELOW the IIS2Bleed fix ($osBuild.$needUbr): install $($FixKBs[$osBuild]) or a later cumulative update (the December 10 out-of-band update also contains it), then restart. $ExploitedText" -RuleId I2B-PATCH-001 }
 } elseif ($osBuild -lt 10240) {
     # Microsoft: HTTP/2 support is present in Windows 10 and Windows Server 2016 (IIS 10); the bug is in the HTTP/2 and HTTP/3 code.
     Add-Finding 'Patch' 'Info' "Microsoft lists no row for build $osBuild. Its HTTP.sys predates HTTP/2 (Windows 10 / Server 2016), so the published route does not apply." -RuleId I2B-PATCH-001
 } else {
     $patched = $false
-    Add-Finding 'Patch' 'Medium' "Microsoft lists no fix for build $osBuild (Server 2016, Windows 11 23H2 and older client releases have no row). The researchers found the bug in every HTTP.sys build they examined; Truesec says these builds cannot be cleared. Turn off HTTP/2 and HTTP/3 (step 2) or move to a supported build." -RuleId I2B-PATCH-001
+    Add-Finding 'Patch' 'Medium' "Microsoft lists no fix for build $osBuild (Server 2016, Windows 11 23H2 and older client releases have no row). The researchers found the bug in every HTTP.sys build they examined; Truesec says these builds cannot be cleared. Turn off HTTP/2 and HTTP/3 (step 2) or move to a supported build. $ExploitedText" -RuleId I2B-PATCH-001
 }
 # An installed update does nothing until the restart (Kudelski: restart required except for hotpatch KBs).
 $pending = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
@@ -986,7 +1071,7 @@ if ($patched -eq $true) {
 } elseif ($protocolsOff) {
     Add-Finding 'HTTP/2 or HTTP/3 enabled' 'Info' 'HTTP/2 and HTTP/3 are turned off in HTTP.sys (all three values are DWORD 0): the researchers'' workaround, which works only after a restart. Install the fix anyway.' -RuleId I2B-EXP-001
 } elseif ($null -ne $patched) {
-    Add-Finding 'HTTP/2 or HTTP/3 enabled' 'Medium' 'HTTP/2 or HTTP/3 is not turned off in HTTP.sys on a server without the fix, so the over-read is reachable (HTTP/2 is on by default for HTTPS on IIS 10), for IIS and every other HTTP.sys application on this host. Per-binding sslFlags cover only those bindings and no source says they stop the crash. A load balancer or proxy that terminates HTTP/2 in front of this server is not counted: it protects only while nothing reaches the server directly over HTTP/2 or HTTP/3. Install the fix, or set EnableHttp2Tls, EnableHttp2Cleartext and EnableHttp3 to DWORD 0 and restart (this breaks gRPC and other HTTP/2-only clients).' -RuleId I2B-EXP-001
+    Add-Finding 'HTTP/2 or HTTP/3 enabled' 'Medium' 'HTTP/2 or HTTP/3 is not turned off in HTTP.sys on a server without the fix, so the over-read is reachable (HTTP/2 is on by default for HTTPS on IIS 10), for IIS and every other HTTP.sys application on this host (an attacker''s target list seen by Lupovis covers ports 443, 80, 8443, 8080 and 5985, the WinRM port that HTTP.sys also serves). Per-binding sslFlags cover only those bindings and no source says they stop the crash. A load balancer or proxy that terminates HTTP/2 in front of this server is not counted: it protects only while nothing reaches the server directly over HTTP/2 or HTTP/3. Install the fix, or set EnableHttp2Tls, EnableHttp2Cleartext and EnableHttp3 to DWORD 0 and restart (this breaks gRPC and other HTTP/2-only clients).' -RuleId I2B-EXP-001
 }
 
 # ================================================================= 3. What the published routes can leak
@@ -1008,10 +1093,12 @@ $rotate = New-Object System.Collections.Generic.List[string]
 $keyFiles = @{}   # in-memory key fingerprint -> files that hold that explicit key; never written
 function Add-KeyFile([string]$Id, [string]$Path) { if (-not $keyFiles.ContainsKey($Id)) { $keyFiles[$Id] = New-Object System.Collections.Generic.List[string] }; $keyFiles[$Id].Add($Path) }
 $leakFiles = @($webFiles | Where-Object { $_.Name -match $LeakFileRx })
+$hmGaps = New-Object System.Collections.Generic.List[string]   # I2B-COV-019, reported after the framework configs are read
 foreach ($wc in $leakFiles) {
     if ($wc.Length -gt 5MB) { continue }
     $text = Get-Content -LiteralPath $wc.FullName -Raw -ErrorAction SilentlyContinue
     if ($null -eq $text) { Add-Finding 'web.config' 'Info' "Could not read $($wc.FullName)" -EvidenceType CoverageGap -RuleId I2B-KEY-005; continue }
+    if ($wc.Name -eq 'web.config') { foreach ($g in @(Get-HealthMonitoringGap $text)) { $hmGaps.Add("$($wc.FullName): $g") } }
     $info = Get-WebConfigLeakInfo $text
     $keyWhere = $wc.FullName
     if ($info.KeySource) {
@@ -1037,7 +1124,9 @@ foreach ($wc in $leakFiles) {
 }
 # Keys in the .NET framework config sit outside every web root: no published route reaches them, but every site without its own key inherits them.
 foreach ($fc in @(Get-ChildItem -Path "$env:windir\Microsoft.NET\Framework*\v*\Config\*" -Include 'machine.config', 'web.config' -File -ErrorAction SilentlyContinue)) {
-    $fi = Get-WebConfigLeakInfo (Get-Content -LiteralPath $fc.FullName -Raw -ErrorAction SilentlyContinue)
+    $fcText = Get-Content -LiteralPath $fc.FullName -Raw -ErrorAction SilentlyContinue
+    foreach ($g in @(Get-HealthMonitoringGap $fcText)) { $hmGaps.Add("$($fc.FullName): $g") }
+    $fi = Get-WebConfigLeakInfo $fcText
     if (-not $fi.ExplicitKey) { continue }
     $rotate.Add($fc.FullName); Add-KeyFile $fi.KeyId $fc.FullName
     $exp = Get-KeyExposure $null $patched $protocolsOff $true
@@ -1053,6 +1142,7 @@ foreach ($id in $keyFiles.Keys) {
     $same = @($keyFiles[$id] | Sort-Object -Unique)
     if ($same.Count -gt 1) { Add-Finding 'Shared machineKey' 'Info' "The same explicit machineKey is in $($same.Count) files: $($same -join '; '). One leak exposes every site that uses it (and every web farm node with a copy, which this host cannot see): rotate it everywhere at once. Compared in memory; no key or fingerprint is written." -EvidenceType Context -RuleId I2B-KEY-004 }
 }
+foreach ($g in $hmGaps) { Add-Finding 'ASP.NET health monitoring' 'Info' "$g. Step 6 then cannot see forged ViewState (event 1316): a coverage gap, not a negative finding. With the default rule ASP.NET writes at most one such event a minute, so counts understate attempts." -EvidenceType CoverageGap -RuleId I2B-COV-019 }
 Add-Finding 'web.config' 'Info' "$($leakFiles.Count) config or backup file(s) checked. Auto-generated keys are not stored in web.config and do not leak this way; any cached static file of up to $([math]::Round($cacheLimit / 1KB)) KB can." -RuleId I2B-KEY-005
 
 # ================================================================= 4. IIS logs
@@ -1171,6 +1261,7 @@ foreach ($e in $w3Events) {
 Add-Finding 'Process audit' 'Info' $(if ($n4688) { "Process-creation (4688) events are logged since $($Since.ToString('yyyy-MM-dd')); $($w3Events.Count) have w3wp.exe as the parent." } else { "No process-creation (4688) events since $($Since.ToString('yyyy-MM-dd')): process auditing is off, or the log could not be read." }) -RuleId I2B-PROC-004
 $hasSysmon = [bool](Get-WinEvent -ListLog 'Microsoft-Windows-Sysmon/Operational' -ErrorAction SilentlyContinue)
 Get-Evt -LogName 'Microsoft-Windows-Sysmon/Operational' -Id 1 | ForEach-Object {
+    if ($_.Properties.Value -match $GsocketRx) { $d = Get-EvtData $_; Add-Finding 'Host artefact in a published IIS2Bleed indicator list' 'High' ("{0} | {1} | {2}. gsocket (gs-netcat) is in CISA's IIS2Bleed rule and in the command history of a crew that used IIS2Bleed inside a network (Lupovis)." -f $_.TimeCreated, $d['Image'], $d['CommandLine']) -EvidenceType PostExploitationActivity -Confidence Moderate -RuleId I2B-IOC-004 }
     if (-not ($_.Properties.Value -match '\\w3wp\.exe$')) { return }
     $d = Get-EvtData $_
     if ([string]$d['ParentImage'] -match '\\w3wp\.exe$') {
@@ -1187,6 +1278,16 @@ foreach ($p in $procs) {
         if ($p.CreationDate) { $childEvents.Add([pscustomobject]@{ TimeUtc = $p.CreationDate.ToUniversalTime(); Name = $p.Name; Shell = $shell }) }
         Add-Finding 'Child of w3wp.exe (running)' $(if ($shell) { 'High' } else { 'Info' }) "PID $($p.ProcessId) $($p.Name): $($p.CommandLine)" -RuleId I2B-PROC-003
     }
+}
+# I2B-IOC-004: host artefacts in CISA's IIS2Bleed hunting rule (2026-12-16). gsocket (gs-netcat) is also in the command history of a crew
+# that ran IIS2Bleed inside a network (Lupovis, 2026-12-14): two sources, High. The two files are CISA's alone, and b.bat is a common name.
+# shortcut: running processes, Sysmon and the files on disk only; the Security log is read for w3wp.exe children alone, so search 4688 for gs-netcat in a SIEM.
+foreach ($p in @($procs | Where-Object { "$($_.Name) $($_.CommandLine)" -match $GsocketRx })) {
+    Add-Finding 'Host artefact in a published IIS2Bleed indicator list' 'High' "Running process PID $($p.ProcessId) $($p.Name): $($p.CommandLine). gsocket (gs-netcat) is in CISA's IIS2Bleed rule and in the command history of a crew that used IIS2Bleed inside a network (Lupovis): a remote shell through a relay that needs no inbound port." -EvidenceType PostExploitationActivity -Confidence Moderate -RuleId I2B-IOC-004
+}
+foreach ($f in @(@("$env:SystemDrive\Users\Public\pwsh.exe", "$env:ProgramData\b.bat") | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Get-Item -Force -ErrorAction SilentlyContinue)) {
+    $what = if ($f.Name -eq 'pwsh.exe') { 'PowerShell 7 is installed under Program Files, not in the public profile' } else { 'a common file name, so check what it runs' }
+    Add-Finding 'Host artefact in a published IIS2Bleed indicator list' 'Medium' "$($f.FullName) exists (created $($f.CreationTime), modified $($f.LastWriteTime)). It is in CISA's IIS2Bleed hunting rule (2026-12-16); $what." -EvidenceType PostExploitationActivity -Confidence $(if ($f.Name -eq 'pwsh.exe') { 'Moderate' } else { 'Low' }) -RuleId I2B-IOC-004
 }
 # Pages an attacker can call directly get a row each; the rest (.dll, .config, ...) one row per folder, or one deployment gives hundreds of rows.
 $changedBy = @{}
@@ -1224,6 +1325,7 @@ if ($unreadableLogs) { $gaps += "$($unreadableLogs.Count) IIS log file(s) could 
 $coreGaps = @($coverage | Where-Object { $_.Core -and -not $_.Ok } | ForEach-Object { $_.Name })
 if ($coreGaps) { $gaps += "not available: $($coreGaps -join ', ')" }
 if ($logSettingGaps) { $gaps += "$($logSettingGaps.Count) IIS logging setting(s) leave out the staging request or the range reply (I2B-COV-018)" }
+if ($hmGaps.Count) { $gaps += "$($hmGaps.Count) ASP.NET health monitoring setting(s) stop event 1316 (I2B-COV-019)" }
 if ($gaps) { Write-Host ('Coverage gaps: ' + ($gaps -join '; ') + '. Findings may be missing.') -ForegroundColor Yellow }
 if ($coreGaps -or $unreadableLogs -or $logSettingGaps) { Write-Host 'With this telemetry the hunt could not reliably establish whether exploitation occurred. Missing data is not a negative finding.' -ForegroundColor Yellow }
 if ($rotate.Count) { Write-Host ("Explicit machine keys on this server (rotate them if it was reachable over HTTP/2 or HTTP/3 without the fix):`n  " + (($rotate | Sort-Object -Unique) -join "`n  ")) -ForegroundColor Yellow }

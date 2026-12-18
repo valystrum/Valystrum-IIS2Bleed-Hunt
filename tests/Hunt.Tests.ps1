@@ -1179,6 +1179,136 @@ Describe 'IIS logging settings that hide the pattern (I2B-COV-018)' {
     }
 }
 
+Describe 'Published indicators and ranges past the end of the file (I2B-IOC-001 to 004, I2B-LOG-008)' {
+    BeforeAll {
+        function New-Log([string[]]$Lines) {
+            $p = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.log')
+            [IO.File]::WriteAllLines($p, [string[]]$Lines)
+            $p
+        }
+        function Find-In([string[]]$Lines, [scriptblock]$SizeOf) { @(Find-Iis2BleedLogHit -Files (New-Log (@($H) + $Lines)) -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf $SizeOf) }
+        $script:H = '#Fields: date time s-sitename cs-method cs-uri-stem cs-uri-query c-ip cs(User-Agent) cs-version sc-status sc-substatus sc-win32-status sc-bytes Range'
+        function Rec([string]$Ip = '203.0.113.9', [string]$Agent = 'Mozilla/5.0', [string]$Query = '', [string]$Xff = '') {
+            [pscustomobject]@{ SourceIp = $Ip; ClientIp = $Ip; UserAgent = $Agent; Query = $Query; Xff = $Xff }
+        }
+    }
+    It 'matches the tool user agent Lupovis and CISA publish (I2B-IOC-001, High confidence)' {
+        $m = @(Get-IocMatch (Rec -Agent 'iis2bleed-audit/2.0'))
+        $m.Count | Should -Be 1
+        $m[0].RuleId | Should -Be 'I2B-IOC-001'
+        $m[0].Confidence | Should -Be 'High'
+    }
+    It 'matches a published address as <Name> with <Conf> confidence' -ForEach @(
+        @{ Name = 'c-ip (Lupovis operator A)'; R = @{ Ip = '172.86.118.64' }; Conf = 'Moderate' }
+        @{ Name = 'an IPv4-mapped c-ip'; R = @{ Ip = '::ffff:172.86.118.64' }; Conf = 'Moderate' }
+        @{ Name = 'an X-Forwarded-For entry (CISA and HoneyLabs)'; R = @{ Ip = '10.0.0.5'; Xff = '203.0.113.1,+58.151.88.135' }; Conf = 'Moderate' }
+        @{ Name = 'CISA''s second address'; R = @{ Ip = '180.71.194.241' }; Conf = 'Low' }
+        @{ Name = 'Lupovis'' lower-confidence server'; R = @{ Ip = '85.155.15.3' }; Conf = 'Low' }
+    ) {
+        $m = @(Get-IocMatch (Rec @R) | Where-Object RuleId -eq 'I2B-IOC-002')
+        $m.Count | Should -Be 1
+        $m[0].Confidence | Should -Be $Conf
+    }
+    It 'matches operator B''s task parameter (I2B-IOC-003) and nothing in ordinary traffic' {
+        @(Get-IocMatch (Rec -Query 'i45243=r1_benign_1765760031')).RuleId | Should -Be 'I2B-IOC-003'
+        @(Get-IocMatch (Rec -Query 'v=2&i45243=r2_malformed_multirange_1765760047')).RuleId | Should -Be 'I2B-IOC-003'
+        @(Get-IocMatch (Rec -Ip '172.86.118.6' -Query 'id=12345_1765760031&i18n=en')).Count | Should -Be 0
+        @(Get-IocMatch (Rec -Ip '172.86.118.640')).Count | Should -Be 0
+    }
+    It 'reports operator A''s requests by user agent and address, Medium' {
+        $r = Find-In @(
+            '2026-12-15 10:00:00 W3SVC1 GET /_IISSTART.png - 198.51.100.7 iis2bleed-audit/2.0 HTTP/2 200 0 0 99000 -'
+            '2026-12-15 10:00:01 W3SVC1 GET / - 172.86.118.64 Mozilla/5.0 HTTP/2 200 0 0 700 -')
+        $ua = @($r | Where-Object RuleId -eq 'I2B-IOC-001'); $ip = @($r | Where-Object RuleId -eq 'I2B-IOC-002')
+        $ua.Count | Should -Be 1; $ua[0].Severity | Should -Be 'Medium'; $ua[0].Confidence | Should -Be 'High'; $ua[0].Detail | Should -Match 'Client 198\.51\.100\.7'
+        $ip.Count | Should -Be 1; $ip[0].Severity | Should -Be 'Medium'; $ip[0].Detail | Should -Match 'operator A'
+    }
+    It 'reports a range starting past the end of the file over HTTP/2 as I2B-LOG-008 (Medium / Moderate)' {
+        $r = @(Find-In @('2026-12-15 00:54:07 W3SVC1 GET /logo.png i45243=r2_malformed_multirange_1765760047 203.0.113.50 Mozilla/5.0 HTTP/2 206 0 0 900 bytes=0-15,+999999999-') { 5000 })
+        $p = @($r | Where-Object RuleId -eq 'I2B-LOG-008')
+        $p.Count | Should -Be 1
+        $p[0].Severity | Should -Be 'Medium'
+        $p[0].Confidence | Should -Be 'Moderate'
+        @($r | Where-Object RuleId -eq 'I2B-IOC-003').Count | Should -Be 1
+    }
+    It 'keeps the HTTP/1.1 scanner lookalike as Info, needs the file size, and leaves the trigger shape to I2B-LOG-005' {
+        $l = '2026-12-15 10:00:00 W3SVC1 GET /a.png - 203.0.113.60 scanner HTTP/1.1 206 0 0 300 bytes=0-64,1000000000-1000000064'
+        @(Find-In @($l) { 5000 } | Where-Object RuleId -eq 'I2B-LOG-008')[0].Severity | Should -Be 'Info'
+        @(Find-In @($l) | Where-Object RuleId -eq 'I2B-LOG-008').Count | Should -Be 0
+        $t = @(Find-In @('2026-12-15 10:00:00 W3SVC1 GET /a.png - 203.0.113.61 x HTTP/2 206 0 998 9000 bytes=5000-,256-') { 5000 })
+        @($t | Where-Object RuleId -eq 'I2B-LOG-005').Count | Should -Be 1
+        @($t | Where-Object RuleId -eq 'I2B-LOG-008').Count | Should -Be 0
+    }
+    It 'checks the past-end shape: <Range> on a <Size>-byte file is <Want>' -ForEach @(
+        @{ Range = 'bytes=0-15,999999999-'; Size = 5000; Want = $true }
+        @{ Range = 'bytes=0-15,5000-'; Size = 5000; Want = $true }
+        @{ Range = 'bytes=0-15,4999-'; Size = 5000; Want = $false }
+        @{ Range = 'bytes=999999999-'; Size = 5000; Want = $false }
+        @{ Range = 'bytes=0-15,-500'; Size = 5000; Want = $false }
+    ) {
+        Test-PastEndRange (Get-RangeShape $Range) $Size | Should -Be $Want
+    }
+    It 'reports HoneyLabs'' sequence of 2026-12-13 as a pair, the swept offsets and the address, with or without Range' {
+        # HoneyLabs: within eight seconds over HTTP/2, the root and /iisstart.png twice, WEB~1.CON and WEB~2.CON twice
+        # each, /web.config once, then eight Range requests from bytes=99710-,512- to bytes=99710-,65536-.
+        $pre = @('/', '/', '/iisstart.png', '/iisstart.png') | ForEach-Object { "2026-12-13 12:27:50 W3SVC1 GET $_ - 58.151.88.135 Mozilla/5.0 HTTP/2 200 0 0 99950" }
+        $pre += @('WEB~1.CON 404 0 0', 'WEB~1.CON 404 0 0', 'WEB~2.CON 404 0 2', 'WEB~2.CON 404 0 2', 'web.config 404 8 0') | ForEach-Object { $u, $s = $_ -split ' ', 2; "2026-12-13 12:27:51 W3SVC1 GET /$u - 58.151.88.135 Mozilla/5.0 HTTP/2 $s 1200" }
+        $sweep = 0..7 | ForEach-Object { "2026-12-13 12:27:5$(2 + $_) W3SVC1 GET /iisstart.png - 58.151.88.135 Mozilla/5.0 HTTP/2 206 0 0 199500 bytes=99710-,$(512 * [math]::Pow(2, $_))-" }
+        $r = @(Find-In (@($pre | ForEach-Object { "$_ -" }) + $sweep) { 99710 })
+        foreach ($id in 'I2B-LOG-001', 'I2B-LOG-005', 'I2B-IOC-002') { @($r | Where-Object RuleId -eq $id).Count | Should -BeGreaterThan 0 -Because $id }
+        @($r | Where-Object RuleId -eq 'I2B-LOG-005')[0].Detail | Should -Match '65536'
+        $n = @(Find-Iis2BleedLogHit -Files (New-Log (@($H -replace ' Range$', '') + $pre + @($sweep -replace ' bytes=\S+$', ''))) -SinceUtc ([datetime]::MinValue) -SeenFields @{} -SizeOf { 99710 })
+        foreach ($id in 'I2B-LOG-001', 'I2B-IOC-002') { @($n | Where-Object RuleId -eq $id).Count | Should -BeGreaterThan 0 -Because $id }
+        @($n | Where-Object RuleId -eq 'I2B-LOG-005').Count | Should -Be 0
+    }
+    It 'lists a 206 for the default IIS start image as an I2B-LOG-004 condition' {
+        $r = @(Find-In @('2026-12-15 10:00:05 W3SVC1 GET /iisstart.png - 203.0.113.70 Mozilla/5.0 HTTP/2 206 0 0 900 -') | Where-Object RuleId -eq 'I2B-LOG-004')
+        $r.Count | Should -Be 1
+        $r[0].Detail | Should -Match 'default IIS start image'
+        $r[0].Confidence | Should -Be 'Low'
+    }
+    It 'names a published-tool request as the first stage of a chain' {
+        $t0 = [datetime]::new(2026, 12, 15, 10, 0, 0, [DateTimeKind]::Utc)
+        $ioc = New-HuntRow 'IIS log: user agent of a published IIS2Bleed tool' 'Medium' 'ExploitationAttempt' 'High' 'I2B-IOC-001' 'x' @{ ClientIp = '198.51.100.7'; TimeUtc = $t0 }
+        $c = @(Get-ChainFinding @($ioc) @([pscustomobject]@{ TimeUtc = $t0.AddMinutes(3); ClientIp = '198.51.100.7'; Strong = $false }) @() @())
+        $c[0].RuleId | Should -Be 'I2B-CHAIN-001'
+        $c[0].Detail | Should -Match 'request from a published IIS2Bleed tool \(I2B-IOC-001'
+    }
+    It 'matches gsocket process names only as whole names' {
+        'C:\tools\gs-netcat.exe -s secret -i' | Should -Match $GsocketRx
+        'gsocket -s secret ssh root@host' | Should -Match $GsocketRx
+        'C:\apps\mygsocketlib.dll' | Should -Not -Match $GsocketRx
+        $Source | Should -Match ([regex]::Escape('"$env:SystemDrive\Users\Public\pwsh.exe", "$env:ProgramData\b.bat"'))
+    }
+}
+
+Describe 'ASP.NET health monitoring that hides event 1316 (I2B-COV-019)' {
+    It 'reports <Name>' -ForEach @(
+        @{ Name = 'health monitoring turned off'; Inner = ''; Attr = ' enabled="false"'; Want = 'enabled="false"' }
+        @{ Name = 'the default audit rule removed'; Inner = '<rules><remove name="Failure Audits Default" /></rules>'; Attr = ''; Want = 'Failure Audits Default' }
+        @{ Name = 'all rules cleared'; Inner = '<rules><clear /><add name="Errors" eventName="All Errors" provider="EventLogProvider" /></rules>'; Attr = ''; Want = 'clear all rules' }
+        @{ Name = 'a <location> that turns it off'; Inner = ''; Attr = ' enabled="false"'; Want = 'enabled="false"'; Location = $true }
+    ) {
+        $hm = "<system.web><healthMonitoring$Attr>$Inner</healthMonitoring></system.web>"
+        $text = if ($Location) { "<configuration><location path=""Shop"">$hm</location></configuration>" } else { "<configuration>$hm</configuration>" }
+        $g = @(Get-HealthMonitoringGap $text)
+        $g.Count | Should -Be 1
+        $g[0] | Should -Match ([regex]::Escape($Want))
+    }
+    It 'stays quiet for <Name>' -ForEach @(
+        @{ Name = 'a config without healthMonitoring'; Text = '<configuration><system.web /></configuration>' }
+        @{ Name = 'cleared rules that log audits again'; Text = '<configuration><system.web><healthMonitoring><rules><clear /><add name="A" eventName="All Audits" provider="EventLogProvider" /></rules></healthMonitoring></system.web></configuration>' }
+        @{ Name = 'an extra rule'; Text = '<configuration><system.web><healthMonitoring><rules><add name="Mail" eventName="All Errors" provider="MailProvider" /></rules></healthMonitoring></system.web></configuration>' }
+        @{ Name = 'text that is not XML'; Text = '<healthMonitoring enabled="false"' }
+    ) {
+        @(Get-HealthMonitoringGap $Text).Count | Should -Be 0
+    }
+    It 'reports each gap as a coverage gap with I2B-COV-019' {
+        $Source | Should -Match "Add-Finding 'ASP.NET health monitoring' 'Info' .*-EvidenceType CoverageGap -RuleId I2B-COV-019"
+        $Source | Should -Match 'if \(\$hmGaps\.Count\) \{ \$gaps \+= '
+    }
+}
+
 Describe 'Rule IDs, redaction and CSV safety' {
     It 'gives every Add-Finding call a rule ID' {
         $calls = @([regex]::Matches($Source, '(?m)^.*\bAdd-Finding\s+[''$].*$') | ForEach-Object { $_.Value })

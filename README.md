@@ -7,8 +7,9 @@ out-of-bounds read over HTTP/2 and HTTP/3 that can leak an IIS `web.config`, inc
 The script checks a Windows IIS server for whether it is exposed, which secrets the published routes can
 leak, and the traces an attack leaves: a staging request followed by a 206 in the IIS logs, HTTP.sys crash
 bugchecks, ViewState payloads and processes started by `w3wp.exe`. It uses Microsoft's fixed builds and the
-detection guidance of the researchers, Kudelski, Elastic and others (December 8–14, 2026; the full list is
-in [docs/SOURCES.md](docs/SOURCES.md)). It changes nothing on the server. Its only output is a CSV report.
+detection guidance of the researchers, Kudelski, Elastic and others, and the first indicators published by
+Lupovis, CISA and HoneyLabs (December 8–18, 2026; the full list is in [docs/SOURCES.md](docs/SOURCES.md)).
+It changes nothing on the server. Its only output is a CSV report.
 
 [![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -23,10 +24,10 @@ Open source under the MIT License. Contributions are welcome: see [CONTRIBUTING.
 |---|---|
 | CVE | CVE-2026-145705 ("IIS2Bleed") |
 | Severity | Microsoft: CVSS 7.5, Important, CWE-125 (out-of-bounds read), information disclosure. The researchers rate the full chain on IIS 9.8. |
-| Affected | HTTP.sys on Windows Server 2019, 2022, 2025, Windows 10 1809 / 21H2 / 22H2, Windows 11 24H2 to 26H2 and 26H1, when HTTP/2 or HTTP/3 is on (HTTP/2 is on by default for HTTPS on IIS 10). Products installed on these Windows versions are exposed through it: Siemens, for example, lists Desigo CC, SiPass, SIPORT and Siveillance Video (SSA-774070); the Windows update fixes them. |
+| Affected | HTTP.sys on Windows Server 2019, 2022, 2025, Windows 10 1809 / 21H2 / 22H2, Windows 11 24H2 to 26H2 and 26H1, when HTTP/2 or HTTP/3 is on (HTTP/2 is on by default for HTTPS on IIS 10). Products installed on these Windows versions are exposed through it: Siemens, for example, lists Desigo CC, SiPass, SIPORT, Siveillance Video and SENTRON Powermanager (SSA-774070) and industrial products such as COMOS Web, WinCC WebNavigator and SIMATIC IPCs (SSA-135195); the Windows update fixes them. |
 | No fix listed | Windows Server 2016, Windows 11 23H2 and older releases: Microsoft lists no row, and Truesec says they cannot be cleared. |
 | Fixed | December 8, 2026 Windows cumulative update (also in the cumulative December 10 out-of-band IIS update, which Microsoft says "provides both sets of fixes") |
-| Exploited | Microsoft: No (still revision 1 on 2026-12-14). Not in CISA KEV (catalog 2026.12.11, still current on 2026-12-14), and CISA's own SSVC assessment says Exploitation "none" (2026-12-10). Health-ISAC relays "a member report of active exploitation" (alert of 2026-12-11), and Etherscan reports "instances of exploitation on some of our servers" in the context of NemesIIS and IIS2Bleed without saying which flaw was used (2026-12-14); neither gives technical detail. Third-party proofs of concept that leak `web.config` and keys are public; honeypots report probing (Previdian: 74 attempts from 8 addresses on 2026-12-10 and 11, none on 2026-12-12 or 13), but no vendor has confirmed a successful leak. No indicators are published. |
+| Exploited | **Yes.** Microsoft: "As of 12/16/2026, Microsoft has reliable evidence of exploitation of this vulnerability" (MSRC revision 1.1, 2026-12-16; the "Exploited" flag in its data still says No on 2026-12-18). CISA added it to the KEV catalog on 2026-12-16 (due date 2026-12-19 for US federal agencies); CISA's own SSVC assessment of 2026-12-10, which says Exploitation "none", has not been updated. Earlier, Health-ISAC relayed "a member report of active exploitation" (alert of 2026-12-11), and Etherscan reports "instances of exploitation on some of our servers" in the context of NemesIIS and IIS2Bleed without saying which flaw was used (2026-12-14); neither gives technical detail. Third-party proofs of concept that leak `web.config` and keys are public. Lupovis read one attacker's records: its tool flagged 340 of 556 servers, and in the detailed records 11 leaked `web.config` text and 2 a connection string, none a `machineKey` (2026-12-17; the tool's own counts, which Lupovis did not test). Honeypots report probing (Previdian: 76 attempts from 10 addresses, last seen 2026-12-17; HoneyLabs logged the full sequence on 2026-12-13). Lupovis, CISA and HoneyLabs published the first indicators: a tool user agent, four addresses, a query parameter and host artefacts (checked as I2B-IOC-001 to 004). |
 
 **How it works.** A request over HTTP/2 or HTTP/3 with two byte ranges, the first starting at the end of the
 file, makes HTTP.sys build a multipart 206 reply with one part too many. That part reads past a cached static
@@ -55,10 +56,10 @@ rotate explicit machine keys and connection-string passwords on any server that 
 | 1 | Patch status | Windows revision (UBR) against Microsoft's fixed revision for the build, builds with no fix listed, pending restart, a feature-management override that names the fix's feature flag (I2B-PATCH-003) |
 | 2 | Attack surface | `EnableHttp2Tls`, `EnableHttp2Cleartext`, `EnableHttp3`, `EnableAltSvc` in HTTP.sys; HTTPS bindings and their `DisableHTTP2` / `DisableQUIC` flags; the size limit of the IIS file cache (I2B-EXP-005) |
 | 3 | What can leak | Every `web.config`, split `.config` file and backup (`.bak`, `.old`, `.orig`) under the IIS sites: explicit `machineKey` (also through `configSource`), connection strings or `appSettings` values with a password, and whether a route reaches it: the 8.3 short name of `web.config` (closed by `runAllManagedModulesForAllRequests` or a `~` deny rule), the real name of the others, the file-cache limit (256 KB unless the server raised it). Each file gets one conclusion: `PotentiallyLeakable`, `RouteNotEstablished` or `NoPublishedRouteDetected`. Also: `appSettings` values named like a secret, keys inherited from the .NET framework config, the same key in several files, mixed HTTPS bindings |
-| 4 | IIS logs | A staging request (protected short name answered 404, or a split config / backup answered 404.7 / 404.3) followed by a 206 to the same client **on the same site**: within 30 s (I2B-LOG-001) or within 10 minutes (I2B-LOG-002), with any POST to an `.aspx` page after it; short-name probes (I2B-LOG-003); suspicious range responses with each condition listed: Win32 status 998, more bytes than the file and its ranges can hold, bursts of 206 for one small static file (I2B-LOG-004); a logged `Range` header with the trigger shape and the offsets swept (I2B-LOG-005); a reply logged at most 2 s before its staging request, as IIS logs requests when they complete (I2B-LOG-006); the audit-check `Range` shape with the first range before the second (I2B-LOG-007). Whether clients reach the server over HTTP/2 or HTTP/3 at all (I2B-EXP-004) |
+| 4 | IIS logs | A staging request (protected short name answered 404, or a split config / backup answered 404.7 / 404.3) followed by a 206 to the same client **on the same site**: within 30 s (I2B-LOG-001) or within 10 minutes (I2B-LOG-002), with any POST to an `.aspx` page after it; short-name probes (I2B-LOG-003); suspicious range responses with each condition listed: Win32 status 998, more bytes than the file and its ranges can hold, bursts of 206 for one small static file, a 206 for the default IIS start image, the first file public tools try (I2B-LOG-004); a logged `Range` header with the trigger shape and the offsets swept (I2B-LOG-005); a reply logged at most 2 s before its staging request, as IIS logs requests when they complete (I2B-LOG-006); the audit-check `Range` shape with the first range before the second (I2B-LOG-007); a range that starts past the end of the file, as one operator's probe sends (I2B-LOG-008). Published indicators: the user agent of a public IIS2Bleed tool (I2B-IOC-001), addresses named by Lupovis and CISA (I2B-IOC-002, also in `X-Forwarded-For`), one operator's query parameter (I2B-IOC-003). Whether clients reach the server over HTTP/2 or HTTP/3 at all (I2B-EXP-004) |
 | 5 | Crashes | System events 1001 and Kernel-Power 41, and kernel dumps, with bugcheck 0x3B or 0x12E (the HTTP.sys crash path). The code is read from the event data, so localized servers are covered |
-| 6 | Use of a leaked key | ViewState events (1316): payloads that decode to a gadget type or an embedded assembly (High), command words and the failure reason (Medium); processes started by `w3wp.exe` (4688, Sysmon, running); new or changed pages, and other changed code or config files per folder |
-| 7 | Chain and coverage | Ties step 4 to step 6 by time: leak, then a ViewState event, a `w3wp.exe` child or a new page (I2B-CHAIN-001); post-exploitation traces without request evidence are not attributed to IIS2Bleed (I2B-CHAIN-002). Lists which telemetry was available (I2B-COV-001 to 014) and IIS logging settings that keep the staging 404 or the 206 reply out of the log files (I2B-COV-018) |
+| 6 | Use of a leaked key | ViewState events (1316): payloads that decode to a gadget type or an embedded assembly (High), command words and the failure reason (Medium); processes started by `w3wp.exe` (4688, Sysmon, running); new or changed pages, and other changed code or config files per folder. Host artefacts named in CISA's hunting rule: gsocket or `gs-netcat` (Sysmon, running), `C:\Users\Public\pwsh.exe`, `C:\ProgramData\b.bat` (I2B-IOC-004) |
+| 7 | Chain and coverage | Ties step 4 to step 6 by time: leak, then a ViewState event, a `w3wp.exe` child or a new page (I2B-CHAIN-001); post-exploitation traces without request evidence are not attributed to IIS2Bleed (I2B-CHAIN-002). Lists which telemetry was available (I2B-COV-001 to 014), IIS logging settings that keep the staging 404 or the 206 reply out of the log files (I2B-COV-018), and ASP.NET health monitoring settings that stop event 1316 (I2B-COV-019) |
 
 The detection patterns are in [docs/IOCS.md](docs/IOCS.md). **Where every check comes from, how it was
 checked, and where the sources disagree is in [docs/SOURCES.md](docs/SOURCES.md).**
@@ -183,7 +184,9 @@ An indicator outranks exposure, and exposure outranks a coverage gap. Without `-
   partial response was sent, not which bytes. The `Range` header is not in IIS logs by default.
 - **A leaked key can be used without a trace here.** A forged forms-authentication cookie shows up as an
   ordinary 200 (Elastic lab). Event 1316 is written only when ASP.NET health monitoring sends it to the event
-  log, and an encrypted ViewState payload shows no markers until it is decrypted with the key.
+  log (the script reports a `web.config` that turns it off, I2B-COV-019). The default rule writes at most one
+  such event a minute, so counts understate attempts. An encrypted ViewState payload shows no markers until it
+  is decrypted with the key.
 - One lab reports malformed range replies logged as 200, not 206. The correlation follows the published
   pattern (206); a 200 with Win32 status 998 is still listed as a condition of I2B-LOG-004 (Medium).
 - A staging request and a range reply are paired only on the same site (`s-sitename`, else the `W3SVC<id>` log
@@ -220,8 +223,11 @@ An indicator outranks exposure, and exposure outranks a coverage gap. Without `-
   HTTP/2-terminating front-end does not cover a node that is unpatched and reachable over HTTP/2 or HTTP/3
   (I2B-EXP-001, I2B-EXP-004). The front-end itself is not checked.
 - 0x3B and 0x12E also have unrelated causes, and a successful leak with large parts does not crash.
-- No vendor has published IPs, user agents or hashes for IIS2Bleed, so the script has none. The default user
-  agents of public tools are named only in a summary of their code, so they are not checked either.
+- The published indicators are few and short-lived. The four addresses are rented servers that can move to
+  someone else; a hit means "look closer", not proof. Lupovis' second operator sent its requests through
+  residential VPN exits, so its addresses are not usable; only its query parameter is checked (I2B-IOC-003,
+  Low). The tool hashes are files on the attacker's server, and the user agents of other public tools are
+  named only in a summary of their code, so neither is checked.
 
 ## Repository layout
 
@@ -230,7 +236,8 @@ src/Valystrum-IIS2Bleed-Hunt.ps1   the hunt script
 tests/Hunt.Tests.ps1               Pester tests (build map, patterns, config parsing, IIS log hunt and correlation
                                    windows, Range parser, proxy identity, key conclusions, chain, telemetry coverage,
                                    IIS logging settings, ViewState, file-cache limit, a public PoC's request sequence,
-                                   Splunk's generated dataset, redaction, CSV safety, rule IDs)
+                                   Splunk's generated dataset, published indicators, ranges past the end of the file,
+                                   ASP.NET health monitoring, redaction, CSV safety, rule IDs)
 docs/IOCS.md                       detection patterns, rule IDs, fixed builds and workaround, with sources
 docs/SOURCES.md                    every source, how it was checked, where sources disagree
 .github/workflows/ci.yml           PSScriptAnalyzer + Pester on Windows
@@ -263,6 +270,8 @@ Report vulnerabilities in this tool privately, as described in [SECURITY.md](SEC
 - Truesec: [IIS2Bleed (CVE-2026-145705)](https://www.truesec.com/hub/blog/iis2bleed-cve-2026-145705)
 - Microsoft: [IIS registry keys (KB 954864)](https://learn.microsoft.com/troubleshoot/iis/use-registry-keys) (the IIS file cache size limit)
 - Mandiant: [Exploitation of KnowledgeDeliver via ViewState deserialization](https://cloud.google.com/blog/topics/threat-intelligence/knowledgedeliver-viewstate-deserialization-vulnerability) (how to read event 1316)
+- CISA: [Known Exploited Vulnerabilities catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) and its [IIS2Bleed hunting rule](https://github.com/cisagov/Detection_Rules/tree/main/Sigma_Rules/2026/Windows/CVE-2026-145705) (indicators)
+- Lupovis: [IIS2Bleed attacker toolkits](https://www.lupovis.io/blog/iis2bleed-attacker-toolkits-60488-targets-five-request-probe) (indicators of two operators)
 - Every other source, and where they disagree: [docs/SOURCES.md](docs/SOURCES.md)
 
 ## License
