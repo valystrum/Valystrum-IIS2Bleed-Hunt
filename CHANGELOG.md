@@ -6,6 +6,56 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-18
+
+CVE-2026-145705 is now exploited in the wild: Microsoft has "reliable evidence of exploitation" (MSRC revision
+1.1, 2026-12-16) and CISA added it to the KEV catalog the same day. This release adds the first published
+indicators and the new request shapes behind them.
+
+### Added
+- Published indicators, from first-hand lists only (Lupovis 2026-12-14 and 2026-12-17, CISA's IIS2Bleed hunting
+  rule of 2026-12-16, HoneyLabs' sighting of 2026-12-13):
+  - I2B-IOC-001: a user agent that names the bug, such as `iis2bleed-audit/2.0` (Lupovis: every request of
+    operator A's tool; CISA). Medium, High confidence.
+  - I2B-IOC-002: requests from `172.86.118.64`, `58.151.88.135`, `180.71.194.241` or `85.155.15.3`, in `c-ip`, in
+    the client resolved through `-TrustedProxy` or in any `X-Forwarded-For` entry. Medium, Moderate or Low
+    confidence per address. These are rented servers: a hit means "look closer".
+  - I2B-IOC-003: operator B's query parameter `i<task>=<step>_<Unix time>` (Lupovis). Medium, Low confidence.
+  - I2B-IOC-004: gsocket (`gs-netcat`) in running processes or Sysmon (High, named by CISA and Lupovis), and
+    `C:\Users\Public\pwsh.exe` or `C:\ProgramData\b.bat` on disk (Medium, CISA).
+- I2B-LOG-008: a `Range` with more than one range in which a range starts at or past the end of the file on disk,
+  such as operator B's `bytes=0-15, 999999999-`, which rules on two open-ended ranges miss (Lupovis' rule). Medium
+  over HTTP/2 or HTTP/3, Info when logged as HTTP/1.x (the scanner lookalike).
+- I2B-LOG-004 lists a 206 for the default IIS start image (`/iisstart.png`, `/_IISSTART.png`) as a condition: the
+  first file public tools and operator A try, and browsers do not ask for parts of it.
+- I2B-COV-019 (coverage gap, exit code 3): a `web.config` or framework root `web.config` whose `healthMonitoring`
+  is turned off, or that removes the default "Failure Audits Default" rule (or clears all rules) without another
+  event-log rule for audits, so ASP.NET writes no event 1316. Source: Microsoft's `healthMonitoring` documentation;
+  the default rule writes at most one such event a minute, which Yamato Security's Hayabusa rule also states.
+- The chain (I2B-CHAIN-001) now starts from I2B-LOG-008, I2B-IOC-001 and I2B-IOC-002 as well.
+- Tests for every new rule, the HoneyLabs sequence of 2026-12-13 (with and without the `Range` field) and operator
+  A's requests.
+
+### Changed
+- The patch rows for a server below the fix, or with no fix listed, now say the CVE is exploited in the wild
+  (MSRC revision 1.1, CISA KEV).
+- I2B-EXP-001 names the ports in an attacker's target list (443, 80, 8443, 8080 and 5985, the WinRM port that
+  HTTP.sys also serves).
+- README: the Exploited row says yes (MSRC revision 1.1, KEV), with Lupovis' and HoneyLabs' observations; the
+  steps table, the limitations and the source list cover the new rules and indicators. Siemens SSA-135195 added.
+- docs/IOCS.md: a new section on the published indicators, with what is published but not checked (operator A's
+  NemesIIS servers and host artefacts, operator B's task server, tool hashes, network traits, the internal crew's
+  file names); notes on the internal crew's request order, CISA's staging names, Ostorlab's scanner and the
+  DN-IIS-CVE-Protector filter; operator B's shape in the network table; Arkime's merged rules; event 1316 and
+  health monitoring.
+- docs/SOURCES.md: last verified 2026-12-18. MSRC (CVRF document revision 4292; the threat flags still say
+  "Exploited: No"), the KEV catalog 2026.12.17, CVE-2026-105519 revision 2.2 and the stale SSVC assessment. New:
+  Lupovis (2026-12-14, 2026-12-17), CISA's hunting rule, HoneyLabs' new entries and CVE page, NCSC-NL 1.0.1,
+  watchTowr, Etherscan's update, Previdian's new figures, Siemens SSA-774070 V1.2 and SSA-135195, Microsoft's
+  `healthMonitoring` documentation, Splunk's merged rule, Hayabusa, WELA and iis-sigma-rules, Microsoft Sentinel's
+  ViewState query, Ostorlab and DN-IIS-CVE-Protector. Trust rule 3 now names the indicator lists. Items not used
+  and pages that could not be read on 2026-12-18 are listed.
+
 ## [1.4.0] - 2026-12-14
 
 ### Added
